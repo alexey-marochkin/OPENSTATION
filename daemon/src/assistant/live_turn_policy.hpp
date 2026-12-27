@@ -317,6 +317,13 @@ inline int wake_capture_preroll_ms(int configured_ms) {
     return std::max(1500, configured_ms);
 }
 
+// Запись речи уже идёт во время получения ключа OAuth. При переподключении не возвращаем
+// границу назад за последнюю закрытую реплику и не отбрасываем новую речь за время подключения.
+inline int64_t oauth_input_boundary_ms(int64_t activation_ms, bool wake, int pre_roll_ms, int64_t last_end_ms) {
+    const auto first_ms = activation_ms - (wake ? wake_capture_preroll_ms(pre_roll_ms) : 0);
+    return std::max(first_ms, last_end_ms);
+}
+
 // Keep the same amount of speech before the detected frame even when
 // the decoder lags behind capture. The reserve is never sent on a fast
 // path or for a wake source without a sample position.

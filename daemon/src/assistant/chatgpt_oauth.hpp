@@ -177,7 +177,8 @@ private:
                       const std::atomic<bool>* abort_req,
                       int& out_status,
                       std::string& out_body,
-                      std::string& out_err);
+                      std::string& out_err,
+                      std::vector<std::string>* realtime_hosts = nullptr);
     bool perform_get(const std::string& url,
                      const std::string& target_host,
                      const std::string& proxy_mode,

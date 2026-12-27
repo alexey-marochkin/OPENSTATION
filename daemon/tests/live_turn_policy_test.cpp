@@ -399,6 +399,19 @@ int main() {
     const int64_t input_boundary = connect_started - wake_capture_preroll_ms(450);
     assert(should_send_audio_stream_end(true, true, false, 10500, input_boundary, 0, 13000, 1500));
     assert(!should_send_audio_stream_end(true, true, false, 10500, 13000 - 450, 0, 13000, 1500));
+
+    // Короткая фраза окончилась за 10 с до получения ключа. Не ждём повторного обращения.
+    const auto oauth_start = oauth_input_boundary_ms(connect_started, true, 450, 0);
+    const auto post_mint = connect_started + 10700;
+    assert(!should_send_audio_stream_end(true, true, false, 10500, post_mint - 1500, 0, 22600, 900));
+    assert(should_send_audio_stream_end(true, true, false, 10500, oauth_start, 0, 22600, 900));
+    assert(should_send_audio_stream_end(true, true, false, 9600, oauth_start, 0, 22600, 900));
+    assert(!should_send_audio_stream_end(true, true, false, 0, oauth_start, 0, 22600, 900));
+    assert(!should_send_audio_stream_end(false, true, false, 10500, oauth_start, 0, 22600, 900));
+    assert(oauth_input_boundary_ms(connect_started, false, 450, 0) == connect_started);
+    const auto reconnect = oauth_input_boundary_ms(connect_started, true, 450, 23000);
+    assert(!should_send_audio_stream_end(true, true, false, 10500, reconnect, 0, 30000, 900));
+    assert(should_send_audio_stream_end(true, true, false, 25000, reconnect, 0, 30000, 900));
     assert(is_voice_stop_keyword("Стоп"));
     assert(is_voice_stop_keyword("ЗАМОЛЧИ"));
     assert(is_voice_stop_keyword("хватит"));

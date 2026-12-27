@@ -27,6 +27,8 @@ struct HttpClientRequest {
     // Alternate TCP destination only. Host header, TLS SNI and certificate identity
     // remain those of url. Cleared on a cross-origin redirect.
     std::string connect_host_override;
+    // Дополнительная граница только для TCP и TLS; ноль оставляет общий таймаут запроса.
+    int connect_timeout_ms = 0;
 };
 
 struct HttpClientResponse {

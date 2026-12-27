@@ -1561,6 +1561,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
                                               uint64_t detected_end,
                                               const std::string& display_text) {
     if (!running_.load()) return false;
+    const int64_t activation_ms = steady_now_ms();
     const bool announcement =
         src == TriggerSource::Text &&
         (wake_kw == "update_announcement" || wake_kw == "alert_announce" ||
@@ -1830,7 +1831,8 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         emit_event("message", "user", shown);
     }
 
-    session_thread_ = std::thread(&AssistantManager::session_worker, this, sid, src, initial_text, c, announcement, replay_context, style);
+    session_thread_ = std::thread(&AssistantManager::session_worker, this, sid, activation_ms, src,
+                                  initial_text, c, announcement, replay_context, style);
     return true;
 }
 
@@ -2596,13 +2598,14 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
 }
 
 void AssistantManager::session_worker(uint64_t sid,
+                                      int64_t activation_ms,
                                       TriggerSource src,
                                       std::string initial_text,
                                       AssistantConfig cfg_snap,
                                       bool announcement,
                                       std::vector<ContextTurn> replay_context,
                                       SessionStyle style) {
-    run_turn(sid, src, std::move(initial_text), cfg_snap, announcement, std::move(replay_context), style);
+    run_turn(sid, activation_ms, src, std::move(initial_text), cfg_snap, announcement, std::move(replay_context), style);
 }
 
 std::string AssistantManager::build_warm_gemini_key(const AssistantConfig& c,
@@ -3173,11 +3176,13 @@ void AssistantManager::warm_gemini_loop() {
     }
 }
 
-void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
+void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSource src, std::string initial_text,
                                 AssistantConfig cfg_snap, bool announcement,
                                 std::vector<ContextTurn> replay_context, SessionStyle style) {
     bool openai = uses_openai(cfg_snap);
     bool openai_oauth_realtime = false;
+    bool first_oauth_audio = true;
+    int64_t oauth_commit_ms = -1;
     std::string oauth_rt_key;
     std::string oauth_rt_model;
     std::vector<std::string> oauth_rt_hosts;
@@ -3195,8 +3200,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in() &&
         cb_.mint_chatgpt_realtime_key) {
         std::string rt_err;
-        if (cb_.mint_chatgpt_realtime_key(cfg_snap, oauth_rt_key, oauth_rt_model, oauth_rt_hosts, rt_err, &session_abort_) &&
-            !oauth_rt_key.empty()) {
+        const auto mint_start = steady_now_ms();
+        const bool minted = cb_.mint_chatgpt_realtime_key(cfg_snap, oauth_rt_key, oauth_rt_model,
+                                                          oauth_rt_hosts, rt_err, &session_abort_) && !oauth_rt_key.empty();
+        LOGI("Assistant", "ChatGPT OAuth #%llu dispatch_ms=%lld mint_ms=%lld minted=%d",
+             static_cast<unsigned long long>(sid), static_cast<long long>(mint_start - activation_ms),
+             static_cast<long long>(steady_now_ms() - mint_start), minted ? 1 : 0);
+        if (minted) {
             openai = true;
             openai_oauth_realtime = true;
             cfg_snap.openai_voice = cfg_snap.openai_oauth_voice;
@@ -3205,7 +3215,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 std::lock_guard<std::mutex> lk(hist_mu_);
                 last_route_ = "chatgpt_oauth_realtime";
             }
-            LOGI("Assistant", "ChatGPT OAuth Realtime voice ready (model=%s, voice=%s, proxyHosts=%zu)",
+            LOGI("Assistant", "ChatGPT OAuth Realtime key ready (model=%s, voice=%s, routes=%zu)",
                  cfg_snap.openai_model.c_str(), cfg_snap.openai_voice.c_str(), oauth_rt_hosts.size());
         } else if (!session_abort_.load()) {
             LOGW("Assistant", "ChatGPT OAuth Realtime unavailable (%s); falling back to Codex voice loop",
@@ -3558,7 +3568,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     bool audio_sent_since_end = false;
     const int64_t initial_audio_boundary_ms = steady_now_ms() -
         (src == TriggerSource::WakeWord ? wake_capture_preroll_ms(cfg_snap.pre_roll_ms) : 0);
-    int64_t last_audio_end_ms = initial_audio_boundary_ms;
+    int64_t last_audio_end_ms = 0;
 
     // OpenAI adapter frames go out in order; the first failed send stops the batch.
     auto send_frames = [&](std::vector<std::string>& frames) -> bool {
@@ -3631,6 +3641,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                  static_cast<long long>(proto->appended_ms()), gate ? 1 : 0);
             music_speech.reset();
             const bool committed = proto->end_turn(tx, gate);
+            if (openai_oauth_realtime && first_oauth_audio && committed) oauth_commit_ms = steady_now_ms();
             if (out_committed) *out_committed = committed;
             for (const auto& frame : tx) {
                 json::Value msg;
@@ -3777,6 +3788,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         } else if (openai_oauth_realtime) {
             const std::vector<std::string> hosts =
                 oauth_rt_hosts.empty() ? std::vector<std::string>{""} : oauth_rt_hosts;
+            const auto connect_start = steady_now_ms();
             for (const auto& h : hosts) {
                 if (session_abort_.load() || !running_.load()) break;
                 upgrade_info = WsUpgradeInfo{};
@@ -3784,12 +3796,14 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 if (ws.connect(openai_rt::kHost, openai_rt::kPort, ws_path, kCaBundlePath, err, 8000,
                                h, false, extra_headers, &upgrade_info, /*fetch_error_body=*/true)) {
                     connected = true;
-                    LOGI("Assistant", "ChatGPT OAuth Realtime WS connected via '%s'",
-                         h.empty() ? "direct" : h.c_str());
+                    LOGI("Assistant", "ChatGPT OAuth #%llu WS connected via %s ws_ms=%lld",
+                         static_cast<unsigned long long>(sid), h.empty() ? "direct" : "proxy",
+                         static_cast<long long>(steady_now_ms() - connect_start));
                     break;
                 }
-                LOGW("Assistant", "ChatGPT OAuth Realtime WS via '%s' failed (http=%d): %s",
-                     h.empty() ? "direct" : h.c_str(), upgrade_info.status, openai_rt::scrub_secrets(err).c_str());
+                LOGW("Assistant", "ChatGPT OAuth #%llu WS via %s failed (http=%d, elapsed_ms=%lld)",
+                     static_cast<unsigned long long>(sid), h.empty() ? "direct" : "proxy", upgrade_info.status,
+                     static_cast<long long>(steady_now_ms() - connect_start));
                 if (upgrade_info.status == 400 || upgrade_info.status == 401 || upgrade_info.status == 404) break;
             }
         } else if (openai) {
@@ -3965,7 +3979,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         initial_speech_ms = last_speech_ms_.load();
         initial_voice_ms = last_voice_ms_.load();
         audio_sent_since_end = false;
-        last_audio_end_ms = initial_audio_boundary_ms; // do not erase speech recorded during TLS/setup
+        last_audio_end_ms = openai_oauth_realtime
+            ? oauth_input_boundary_ms(activation_ms, src == TriggerSource::WakeWord, cfg_snap.pre_roll_ms, last_audio_end_ms)
+            : initial_audio_boundary_ms;
+        oauth_commit_ms = -1;
 
         // Provider-neutral dispatch of one LiveEvent. Returns false to stop
         // processing the rest of the frame (the legacy handlers' early returns).
@@ -4459,6 +4476,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         }
                         cb_.play_pcm(reinterpret_cast<const int16_t*>(pcm_bytes.data()), frames, rate, 1,
                                      cur_hold_id_.load());
+                        if (openai_oauth_realtime && first_oauth_audio) {
+                            // До передачи первого PCM плееру, включая речь пользователя. -1: не было ручного commit.
+                            first_oauth_audio = false;
+                            LOGI("Assistant", "ChatGPT OAuth #%llu activation_to_pcm_ms=%lld commit_to_pcm_ms=%lld",
+                                 static_cast<unsigned long long>(sid), static_cast<long long>(model_audio_ms - activation_ms),
+                                 static_cast<long long>(oauth_commit_ms < 0 ? -1 : model_audio_ms - oauth_commit_ms));
+                        }
                         std::lock_guard<std::mutex> lk(hist_mu_);
                         conversation_.audio(cur_hold_id_.load(), uint64_t(frames) * 48000 / rate);
                     }
@@ -4919,10 +4943,17 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     listen_idle_since = std::chrono::steady_clock::now();
                     listen_unconfirmed_since = listen_idle_since;
                     last_pcm_flush_tp = listen_idle_since;
-                    LOGI("Assistant", "%s session ready (warm=0, via=%s, voice=%s, ready_ms=%lld)", prov,
-                         cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : "direct",
-                         active_voice(cfg_snap).c_str(),
-                         static_cast<long long>(steady_now_ms() - session_t0_ms));
+                    if (openai_oauth_realtime) {
+                        const auto ready = steady_now_ms();
+                        LOGI("Assistant", "ChatGPT OAuth session ready (sid=%llu, ready_ms=%lld, activation_to_ready_ms=%lld)",
+                             static_cast<unsigned long long>(sid), static_cast<long long>(ready - session_t0_ms),
+                             static_cast<long long>(ready - activation_ms));
+                    } else {
+                        LOGI("Assistant", "%s session ready (warm=0, via=%s, voice=%s, ready_ms=%lld)", prov,
+                             cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : "direct",
+                             active_voice(cfg_snap).c_str(),
+                             static_cast<long long>(steady_now_ms() - session_t0_ms));
+                    }
                     if (!pending_voice_greeting.empty()) {
                         set_state(AssistantState::Thinking);
                         send_client_text(pending_voice_greeting);

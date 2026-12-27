@@ -366,7 +366,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     }
 
     const bool use_tls = (u.scheme == "https");
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::clamp(req.timeout_ms, 500, 180000));
+    const auto request_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::clamp(req.timeout_ms, 500, 180000));
+    auto deadline = request_deadline;
     auto rem_ms = [&]() -> int {
         auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                         deadline - std::chrono::steady_clock::now())
@@ -396,6 +397,10 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     const std::string& tcp_host = !req.connect_host_override.empty()
                                       ? req.connect_host_override
                                       : (req.connect_host.empty() ? u.host : req.connect_host);
+    if (req.connect_timeout_ms > 0) {
+        deadline = std::min(request_deadline, std::chrono::steady_clock::now() +
+                                             std::chrono::milliseconds(req.connect_timeout_ms));
+    }
     int fd = connect_tcp(tcp_host, u.port, std::max(500, rem_ms()), req.abort_req, conn_err);
     if (fd < 0) {
         resp.error = conn_err;
@@ -490,6 +495,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         }
     }
 
+    // После успешного соединения сохраняем исходный бюджет на отправку и получение ответа.
+    deadline = request_deadline;
     auto write_all = [&](const uint8_t* data, size_t len) -> bool {
         size_t off = 0;
         while (off < len && !aborted(req.abort_req)) {

@@ -210,13 +210,14 @@ private:
                                 uint64_t detected_end = 0,
                                 const std::string& display_text = "");
     void session_worker(uint64_t sid,
+                        int64_t activation_ms,
                         TriggerSource src,
                         std::string initial_text,
                         AssistantConfig cfg_snap,
                         bool announcement,
                         std::vector<ContextTurn> replay_context,
                         SessionStyle style = SessionStyle::Normal);
-    void run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
+    void run_turn(uint64_t sid, int64_t activation_ms, TriggerSource src, std::string initial_text,
                   AssistantConfig cfg_snap, bool announcement,
                   std::vector<ContextTurn> replay_context, SessionStyle style);
     bool route_turn(uint64_t sid, TriggerSource& src, std::string& text,

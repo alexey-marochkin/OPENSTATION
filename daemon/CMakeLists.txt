@@ -625,6 +625,13 @@ if(OPENSTATION_BUILD_TESTS)
         )
         target_link_libraries(chatgpt_oauth_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
+        openstation_add_test(chatgpt_startup_test tests/chatgpt_startup_test.cpp src/assistant/chatgpt_oauth.cpp)
+        target_link_libraries(chatgpt_startup_test PRIVATE Threads::Threads)
+
+        openstation_add_test(http_connect_timeout_test tests/http_connect_timeout_test.cpp src/net/http_client.cpp)
+        target_link_libraries(http_connect_timeout_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+        set_tests_properties(http_connect_timeout_test PROPERTIES TIMEOUT 10)
+
         openstation_add_test(hdmi_max_route_test
             ../extras/hdmi-max/route_test.cpp
         )

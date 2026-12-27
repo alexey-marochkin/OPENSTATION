@@ -733,12 +733,16 @@ bool ChatGptOAuthManager::perform_post(const std::string& url,
                                        const std::atomic<bool>* abort_req,
                                        int& out_status,
                                        std::string& out_body,
-                                       std::string& out_err) {
+                                       std::string& out_err,
+                                       std::vector<std::string>* realtime_hosts) {
     out_status = 0;
     out_body.clear();
     out_err.clear();
-    const auto candidates = candidate_connect_hosts(proxy_mode, target_host, abort_req);
-    for (const auto& ip : candidates) {
+    const auto route_start = std::chrono::steady_clock::now();
+    auto candidates = candidate_connect_hosts(proxy_mode, target_host, abort_req);
+    const auto route_end = std::chrono::steady_clock::now();
+    for (auto it = candidates.begin(); it != candidates.end(); ++it) {
+        const auto& ip = *it;
         if (abort_req && abort_req->load()) {
             out_err = "Отменено";
             return false;
@@ -757,11 +761,23 @@ bool ChatGptOAuthManager::perform_post(const std::string& url,
         }
         req.body = body;
         req.timeout_ms = timeout_ms;
+        // Только промежуточные точки smart-auto для выдачи ключа. Время ответа HTTP не сокращаем.
+        if (realtime_hosts && it + 1 != candidates.end() && sanitize_proxy(proxy_mode) == "smart-auto")
+            req.connect_timeout_ms = 2500;
         req.max_redirects = 0;
         req.max_body_bytes = max_body_bytes;
         req.abort_req = abort_req;
 
+        const auto post_start = std::chrono::steady_clock::now();
         HttpClientResponse resp = http_perform(req);
+        if (realtime_hosts) {
+            using namespace std::chrono;
+            LOGI("ChatGptOAuth", "Realtime key route_ms=%lld attempt=%zu/%zu post_ms=%lld status=%d",
+                 static_cast<long long>(duration_cast<milliseconds>(route_end - route_start).count()),
+                 static_cast<size_t>(it - candidates.begin()) + 1, candidates.size(),
+                 static_cast<long long>(duration_cast<milliseconds>(steady_clock::now() - post_start).count()),
+                 resp.status_code);
+        }
         if (abort_req && abort_req->load()) {
             out_err = "Отменено";
             return false;
@@ -785,6 +801,12 @@ bool ChatGptOAuthManager::perform_post(const std::string& url,
             if (!ip.empty() && ((resp.status_code >= 200 && resp.status_code < 300) || resp.status_code == 401)) {
                 remember_good_proxy(target_host, ip);
             }
+            if (realtime_hosts && (resp.status_code == 200 || resp.status_code == 201)) {
+                // Тот же адрес первым для WebSocket, включая прямой маршрут. Не повторяем DoH.
+                std::rotate(candidates.begin(), it, it + 1);
+                *realtime_hosts = std::move(candidates);
+            }
+            out_err.clear();
             out_status = resp.status_code;
             out_body = std::move(resp.body);
             return true;
@@ -1282,15 +1304,20 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
     for (size_t p_idx = 0; p_idx < payload_attempts.size(); ++p_idx) {
         if (p_idx == 1 && out_effective_model == "gpt-realtime-1.5") continue;
         for (int attempt = 0; attempt < 2; ++attempt) {
+            if (abort_req && abort_req->load()) {
+                out_err = "Отменено";
+                return false;
+            }
             std::string tok, acc;
             if (!ensure_valid_access_token(proxy_mode, tok, acc, out_err, attempt == 1, abort_req)) {
                 return false;
             }
             int status = 0;
             std::string resp_body;
+            std::vector<std::string> hosts;
             if (!perform_post(kCodexRealtimeClientSecretsUrl, "api.openai.com", proxy_mode,
                               "application/json", payload_attempts[p_idx], tok, acc, false,
-                              10000, 32 * 1024, abort_req, status, resp_body, out_err)) {
+                              10000, 32 * 1024, abort_req, status, resp_body, out_err, &hosts)) {
                 return false;
             }
             if (status == 401 && attempt == 0) continue;
@@ -1301,7 +1328,7 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
                     out_key = std::move(ek);
                     if (!server_model.empty()) out_effective_model = server_model;
                     else if (p_idx == 1) out_effective_model = "gpt-realtime-1.5";
-                    out_connect_hosts = candidate_connect_hosts(proxy_mode, "api.openai.com", abort_req);
+                    out_connect_hosts = std::move(hosts);
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         realtime_state_ = "ready";
@@ -1313,16 +1340,15 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
                     return true;
                 }
                 out_err = "ChatGPT вернул client_secrets без ключа ek_";
-                LOGW("ChatGptOAuth", "Unexpected client_secrets payload: %.200s", resp_body.c_str());
+                LOGW("ChatGptOAuth", "Unexpected client_secrets payload (HTTP %d)", status);
                 break;
             }
             if ((status == 400 || status == 404 || status == 422) && p_idx + 1 < payload_attempts.size()) {
-                LOGW("ChatGptOAuth", "client_secrets attempt %zu HTTP %d: %.180s",
-                     p_idx, status, resp_body.c_str());
+                LOGW("ChatGptOAuth", "client_secrets attempt %zu HTTP %d", p_idx, status);
                 break; // try next fallback payload shape
             }
             out_err = "ChatGPT Realtime client_secrets HTTP " + std::to_string(status);
-            LOGW("ChatGptOAuth", "client_secrets rejected (HTTP %d): %.200s", status, resp_body.c_str());
+            LOGW("ChatGptOAuth", "client_secrets rejected (HTTP %d)", status);
             if (status == 403 || status == 404 || status == 400 || status == 422) {
                 mark_realtime_unavailable(out_err);
             }
