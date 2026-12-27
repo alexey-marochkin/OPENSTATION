@@ -1304,13 +1304,13 @@
 
                   <div class="form-row">
                     <label for="astModel" id="astModelLabel">Модель Gemini Live</label>
-                    <input type="text" id="astModel" hidden />
+                    <input type="text" id="astModel" aria-describedby="astModelHint" spellcheck="false" autocomplete="off" hidden />
                     <select id="astFreeLive" aria-label="Модель Gemini Live">
                       <option value="gemini-4-live">Gemini 4 Live</option>
                       <option value="gemini-3.8-live">Gemini 3.8 Live</option>
                       <option value="gemini-2.5-flash-native-audio-preview-12-2025">Gemini 2.5 Flash Native Audio</option>
                     </select>
-                    <div class="hint" id="astModelHint">Для поиска в интернете станция использует RSS.</div>
+                    <div class="hint" id="astModelHint" aria-live="polite">Для поиска в интернете станция использует RSS.</div>
                   </div>
 
                 <!-- Blocks marked data-provider are shown by app.js only for the active
@@ -1318,11 +1318,12 @@
                 <div data-provider="openai" style="display:none;">
                   <div class="form-row">
                     <label for="astOpenAiModel">Выбрать модель</label>
-                    <select id="astOpenAiModel">
+                    <select id="astOpenAiModel" aria-describedby="astModelHint">
                       <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini</option>
                       <option value="gpt-realtime-2.1">gpt-realtime-2.1</option>
+                      <option value="gpt-live-1.2">gpt-live-1.2</option>
                     </select>
-                    <div class="hint">Подставляет имя модели в поле «Модель OpenAI Realtime» выше; свою модель можно ввести вручную. Список моделей приходит от станции.</div>
+                    <div class="hint">Список моделей приходит от станции. GPT-Live-1.2 работает через платный API, не по подписке ChatGPT.</div>
                   </div>
                   <div class="form-row toggle-row">
                     <div>

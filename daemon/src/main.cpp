@@ -12,6 +12,7 @@
 #include "assistant/assistant_manager.hpp"
 #include "assistant/giga_am_asr.hpp"
 #include "assistant/assistant_voices.hpp"
+#include "assistant/openai_live.hpp"
 #include "assistant/openai_realtime.hpp"
 #include "assistant/chatgpt_oauth.hpp"
 #include "assistant/dictation_manager.hpp"
@@ -224,13 +225,11 @@ int64_t steady_ms_main() {
 
 } // namespace
 
-// Connectivity probe for the OpenAI Realtime backend: opens the WebSocket with the
-// bearer header, waits for session.created, answers with the real session.update and
-// reports session.updated. No audio is sent, so the probe costs no tokens.
-openstation::json::Value probe_openai_realtime_json(const std::string& api_key_in,
-                                                    const std::string& model_in,
-                                                    const std::string& voice_in,
-                                                    bool transcription) {
+// Открываем только выбранный протокол, без микрофона. Live может тарифицировать саму сессию.
+openstation::json::Value probe_openai_json(const std::string& api_key_in,
+                                           const std::string& model_in,
+                                           const std::string& voice_in,
+                                           bool transcription) {
     using namespace openstation;
     using json::Value;
 
@@ -243,9 +242,18 @@ openstation::json::Value probe_openai_realtime_json(const std::string& api_key_i
     res["expiresAt"] = Value::make_int(0);
 
     AssistantConfig cfg;
+    cfg.mode = "openai";
     cfg.openai_api_key = openai_rt::sanitize_api_key(api_key_in);
     cfg.openai_model = trim_ws_copy(model_in);
-    if (!openai_rt::model_allowed(cfg.openai_model)) cfg.openai_model = openai_rt::kDefaultModel;
+    if (cfg.openai_model.empty()) cfg.openai_model = openai_rt::kDefaultModel;
+    const bool live_api = openai_live::selected(cfg);
+    if (!live_api && !openai_rt::model_allowed(cfg.openai_model)) {
+        res["ok"] = Value::make_bool(false);
+        res["kind"] = Value::make_str("invalid_request");
+        res["error"] = Value::make_str("Эта модель OpenAI не поддерживается. Выберите модель из списка");
+        return res;
+    }
+    res["model"] = Value::make_str(cfg.openai_model);
     if (cfg.openai_api_key.empty()) {
         res["ok"] = Value::make_bool(false);
         res["kind"] = Value::make_str("auth");
@@ -262,20 +270,11 @@ openstation::json::Value probe_openai_realtime_json(const std::string& api_key_i
     // One overall budget (connect 5.5 s + wait 5 s): the launcher's HTTP read timeout is 13 s.
     const auto deadline = t0 + std::chrono::milliseconds(5500 + 5000);
 
-    openai_rt::SessionParams params;
-    params.instructions = "You are a connectivity probe. Reply with one short word.";
-    // The saved voice and transcription settings, so the probe rejects what the session would.
-    if (voice_known("openai", trim_ws_copy(voice_in))) params.voice = trim_ws_copy(voice_in);
-    params.transcription = transcription;
-    params.tools = openai_rt::convert_tool_decls(build_tool_decls(cfg, "openai", json::Value::make_arr()));
-    params.event_id_prefix = "evtprobe";
-    openai_rt::Session proto(params);
-
+    if (voice_known("openai", trim_ws_copy(voice_in))) cfg.openai_voice = trim_ws_copy(voice_in);
     TlsWsClient ws;
     WsUpgradeInfo upgrade_info;
     std::string err;
-    std::vector<std::string> pending_tx;
-    const bool connected = ws.connect(openai_rt::kHost, openai_rt::kPort, openai_rt::ws_path(cfg),
+    const bool connected = ws.connect(openai_rt::kHost, openai_rt::kPort, live_api ? openai_live::kPath : openai_rt::ws_path(cfg),
                                       "/data/local/openstation/cacert.pem", err, 5500, "", false,
                                       openai_rt::handshake_headers(cfg), &upgrade_info, true);
     auto finish_error = [&](const openai_rt::ErrorInfo& ei) {
@@ -293,6 +292,23 @@ openstation::json::Value probe_openai_realtime_json(const std::string& api_key_i
                                                  "Нет связи с OpenAI: " + openai_rt::scrub_secrets(err), err});
     }
 
+    if (live_api) {
+        const auto connected_ms = elapsed();
+        const auto result = openai_live::run(ws, cfg, steady_ms_main, nullptr);
+        ws.close();
+        res["ok"] = Value::make_bool(result.error.empty() && result.finalized && result.ready_ms >= 0);
+        res["latencyMs"] = Value::make_int(result.ready_ms < 0 ? elapsed() : connected_ms + result.ready_ms);
+        res["error"] = Value::make_str(result.error);
+        return res;
+    }
+
+    openai_rt::SessionParams params;
+    params.instructions = "You are a connectivity probe. Reply with one short word.";
+    params.voice = cfg.openai_voice;
+    params.transcription = transcription;
+    params.tools = openai_rt::convert_tool_decls(build_tool_decls(cfg, "openai", json::Value::make_arr()));
+    params.event_id_prefix = "evtprobe";
+    openai_rt::Session proto(params);
     bool ready = false;
     while (ws.is_connected()) {
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -523,7 +539,7 @@ int main(int argc, char** argv) {
             const std::string key = (i + 1 < argc) ? argv[i + 1] : "";
             const std::string model = (i + 2 < argc) ? argv[i + 2] : "";
             const std::string voice = (i + 3 < argc) ? argv[i + 3] : "";
-            openstation::json::Value pr = probe_openai_realtime_json(key, model, voice, true);
+            openstation::json::Value pr = probe_openai_json(key, model, voice, true);
             const std::string err_text = openai_rt::scrub_secrets(pr.dump(-1));
             printf("PROBE [openai]: %s\n", err_text.c_str());
             return pr.get("ok") && pr.get("ok")->as_bool(false) ? 0 : 1;
@@ -12028,6 +12044,16 @@ fi
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                 }
+                if (const auto* a = v.get("assistant")) {
+                    if (const auto* m = a->get("openaiOauthRealtimeModel"); m && trim_ws_copy(m->as_str()) == openai_live::kModel) {
+                        json::Value failure = json::Value::make_obj();
+                        failure["error"] = json::Value::make_str(openai_live::kOAuthError);
+                        return HttpResponse::json(failure.dump(-1), 400);
+                    }
+                    if (const auto* m = a->get("openaiModel"); m && m->is_str() && !m->str_val.empty() &&
+                        m->str_val != openai_live::kModel && !openai_rt::model_allowed(m->str_val))
+                        return HttpResponse::json(R"({"error":"Модель OpenAI не поддерживается. Выберите модель из списка"})", 400);
+                }
                 if (const auto* iot = v.get("yandexIot"); iot && iot->is_obj() &&
                     (iot->get("enabled") || iot->get("token") || iot->get("clearToken"))) yiot_pairing.invalidate();
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -13141,6 +13167,12 @@ fi
                     json::Value pr = json::Value::make_obj();
                     pr["provider"] = json::Value::make_str("chatgpt_oauth");
                     pr["kind"] = json::Value::make_str("oauth");
+                    if ((v.get("openaiModel") && oa_model == openai_live::kModel) ||
+                        (v.get("openaiOauthRealtimeModel") && trim_ws_copy(v.get("openaiOauthRealtimeModel")->as_str()) == openai_live::kModel)) {
+                        pr["ok"] = json::Value::make_bool(false);
+                        pr["error"] = json::Value::make_str(openai_live::kOAuthError);
+                        return HttpResponse::json(pr.dump(-1), 200);
+                    }
                     if (!chatgpt_oauth.is_logged_in()) {
                         pr["ok"] = json::Value::make_bool(false);
                         pr["code"] = json::Value::make_int(401);
@@ -13182,10 +13214,13 @@ fi
                     return HttpResponse::json(pr.dump(-1), 200);
                 }
                 if (provider == "openai") {
+                    if (oa_model == openai_live::kModel && !openai_live::probe_confirmed(v)) {
+                        return HttpResponse::json(R"({"ok":false,"error":"Подтвердите проверку платной сессии GPT-Live-1.2 в веб-панели"})", 200);
+                    }
                     if (oa_key.empty()) oa_key = c.assistant.openai_api_key;
                     (void)oa_proxy; // personal relay is not supported in this build (direct route only)
-                    json::Value pr = probe_openai_realtime_json(oa_key, oa_model, c.assistant.openai_voice,
-                                                                c.assistant.openai_transcription);
+                    json::Value pr = probe_openai_json(oa_key, oa_model, c.assistant.openai_voice,
+                                                      c.assistant.openai_transcription);
                     return HttpResponse::json(pr.dump(-1), 200);
                 }
                 std::string key = c.assistant.gemini_api_key;

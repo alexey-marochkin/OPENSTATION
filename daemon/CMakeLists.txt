@@ -83,6 +83,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/assistant/agent_runner.cpp
         src/assistant/gemini_live_parser.cpp
         src/assistant/openai_realtime.cpp
+        src/assistant/openai_live.cpp
         src/assistant/chatgpt_oauth.cpp
         src/assistant/giga_ezh_spotter.cpp
         src/assistant/giga_am_asr.cpp
@@ -387,6 +388,7 @@ if(OPENSTATION_BUILD_TESTS)
     openstation_add_test(live_event_gemini_parser_test tests/live_event_gemini_parser_test.cpp
         src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)
     openstation_add_test(openai_realtime_test tests/openai_realtime_test.cpp src/assistant/openai_realtime.cpp)
+    openstation_add_test(openai_live_test tests/openai_live_test.cpp src/assistant/openai_live.cpp)
     openstation_add_test(yandex_iot_access_test tests/yandex_iot_access_test.cpp src/config.cpp)
     openstation_add_test(golden_setup tests/tools/dump_legacy_setup.cpp src/assistant/assistant_catalog.cpp)
     set_tests_properties(golden_setup PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")

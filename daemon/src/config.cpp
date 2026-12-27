@@ -2,6 +2,7 @@
 #include "system/accessibility_component.hpp"
 #include "assistant/cloud_chat.hpp"
 #include "assistant/assistant_voices.hpp"
+#include "assistant/openai_live.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
 
@@ -413,7 +414,7 @@ void DaemonConfig::sanitize_and_validate() {
         if (!is_one_of(assistant.voice_barge_in_mode, {"full", "commands", "off"})) {
             assistant.voice_barge_in_mode = "commands";
         }
-        if (!is_one_of(assistant.openai_model, {"gpt-realtime-2.1-mini", "gpt-realtime-2.1"})) {
+        if (!is_one_of(assistant.openai_model, {"gpt-realtime-2.1-mini", "gpt-realtime-2.1", openai_live::kModel})) {
             LOGW("Config", "Unknown OpenAI model '%s', falling back to gpt-realtime-2.1-mini", assistant.openai_model.c_str());
             assistant.openai_model = "gpt-realtime-2.1-mini";
         }

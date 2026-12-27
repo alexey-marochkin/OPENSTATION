@@ -494,6 +494,19 @@ int main() {
         rt.sanitize_and_validate();
         assert(rt.assistant.openai_api_key == "sk-secret-openai");
         assert(rt.assistant.openai_voice == "cedar");
+
+        // Live доступен только при явном выборе API. Смена способа входа не переносит модель в OAuth.
+        json::Value live_patch = json::Value::make_obj();
+        live_patch["assistant"]["openaiModel"] = json::Value::make_str("gpt-live-1.2");
+        rt.from_json(live_patch);
+        assert(rt.assistant.openai_model == "gpt-live-1.2");
+        assert(rt.assistant.openai_oauth_realtime_model == "gpt-realtime-1.5");
+        DaemonConfig restored;
+        restored.from_json(rt.to_json());
+        assert(restored.assistant.openai_model == "gpt-live-1.2");
+        live_patch["assistant"]["openaiModel"] = json::Value::make_str("gpt-realtime-2.1-mini");
+        restored.from_json(live_patch);
+        assert(restored.assistant.openai_model == "gpt-realtime-2.1-mini");
     }
     // Zigbee config defaults, bounds clamping & JSON roundtrip
     {
