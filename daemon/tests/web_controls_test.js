@@ -699,6 +699,27 @@ test("assistant choices round-trip across both ChatGPT logins and tolerate stale
   assert.equal(assistantChoice({mode:"openai", routing:"chatgpt_oauth"}), "openai");
   assert.throws(() => verifyAssistantSave({config:{assistant:{mode:"gemini"}}}, assistantSelection("openai")));
   assert.throws(() => verifyAssistantSave({config:{assistant:{openaiApiKeySet:false}}}, {openaiApiKey:"test"}));
+  assert.throws(() => verifyAssistantSave({config:{assistant:{openaiModel:"gpt-realtime-2.1-mini"}}}, {openaiModel:"gpt-live-1.2"}));
+});
+
+test("Проверка Live требует согласия на платную сессию и подтверждения модели, OAuth не меняется", async () => {
+  const calls = [], messages = [];
+  let approved = false;
+  const run = vm.runInNewContext(fragment("app.js", "async function runAssistantTest(", "const WIZ_PROMPTS =") + "\nrunAssistantTest", {
+    window: {confirm: () => approved}, providerEntry: () => ({}),
+    setSpriteText: (_, icon, text) => messages.push({icon, text}),
+    api: async (_, method, body) => { calls.push([body.provider, body.confirmLive]); return {ok:true, latencyMs:42}; }
+  });
+  const banner = {classList:{contains: () => false}};
+  const body = {openaiModel:"gpt-live-1.2"};
+  await run("openai", body, banner);
+  assert.equal(calls.length, 0);
+  await run("chatgpt_oauth", {}, banner);
+  assert.deepEqual(calls, [["chatgpt_oauth", undefined]]);
+  approved = true;
+  await run("openai", body, banner);
+  assert.deepEqual(calls, [["chatgpt_oauth", undefined], ["openai", true]]);
+  assert.equal(messages.at(-1).icon, "cross");
 });
 
 test("Web wizard keeps settings open on a rejected save, failed completion or missing confirmation",async()=>{

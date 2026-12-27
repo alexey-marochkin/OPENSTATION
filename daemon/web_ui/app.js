@@ -361,7 +361,7 @@
       pc: "Для ответов используется компьютер в домашней сети. Голос распознаёт Gemini.",
       cloud: "Ниже выберите модель и добавьте её ключ. Для распознавания речи доступны Gemini и DeepSeek.",
       chatgpt_oauth: "Войдите в аккаунт ChatGPT ниже. Ключ API не нужен.",
-      openai: "Для голосового диалога через OpenAI Realtime нужен ключ API. Подписка ChatGPT оплачивается отдельно.",
+      openai: "Для Realtime и GPT-Live нужен ключ OpenAI API. Подписка ChatGPT не покрывает расходы API.",
       gemini: "Gemini Live · Только функции Free Tier. При отказе Google локальные команды останутся доступны.",
       wyoming: "Запросы обрабатывает Home Assistant.",
       off: "Ассистент отключён. Сохранённые ключи останутся на станции."
@@ -385,6 +385,9 @@
     }
     if (patch.openaiDelivery && saved?.openaiDelivery !== patch.openaiDelivery) {
       throw new Error("Станция не подтвердила интонацию");
+    }
+    if (patch.openaiModel && saved?.openaiModel !== patch.openaiModel) {
+      throw new Error("Станция не подтвердила выбранную модель OpenAI. Проверьте версию прошивки.");
     }
   }
   async function refreshStatus(populateInputs = false) {
@@ -2240,8 +2243,8 @@
       ]
     },
     openai: {
-      id: "openai", label: "ChatGPT (OpenAI Realtime)",
-      models: ["gpt-realtime-2.1-mini", "gpt-realtime-2.1"], defaultModel: "gpt-realtime-2.1-mini", defaultVoice: "marin",
+      id: "openai", label: "OpenAI API (Realtime / Live)",
+      models: ["gpt-realtime-2.1-mini", "gpt-realtime-2.1", "gpt-live-1.2"], defaultModel: "gpt-realtime-2.1-mini", defaultVoice: "marin",
       keyLabel: "OpenAI API Key", keyPlaceholder: "sk-proj-...", keySet: false,
       routeLabel: "Соединение с OpenAI (свой SNI-прокси)", routeSupported: false, routeHint: "",
       warning: "Доступ к OpenAI через VPN формально нарушает его условия — в августе 2026 массово блокировали аккаунты. Продолжайте на свой риск.",
@@ -2400,6 +2403,18 @@
       opt.disabled = hide;
     });
   }
+  // Настройки Realtime сохраняются при переключении, но не влияют на голосовой поток Live.
+  function updateOpenAiModelHint(isOpenAi) {
+    const live = isOpenAi && $("astModel").value.trim() === "gpt-live-1.2";
+    const hint = $("astModelHint");
+    const text = live
+      ? "Экспериментальный режим: только микрофон станции, без истории и инструментов. Чтобы говорить во время ответа, выберите «Голосовое перебивание агента» → «Полное». Нужен микрофон с VQE. Проверка связи тоже открывает платную сессию."
+      : isOpenAi ? "Выберите поддерживаемую модель из списка или введите её название вручную."
+                 : "В списке только модели с бесплатным тарифом. Поиск работает через RSS без Google Search.";
+    if (hint && hint.textContent !== text) hint.textContent = text;
+    $("astOpenAiTranscription").closest(".form-row").hidden = live;
+    if (isOpenAi) $("astDeliveryRow").hidden = live || !state?.config?.assistant?.openaiDelivery;
+  }
   function applyProviderFields(rawMode, opts) {
     const o = opts || {};
     const pid = providerOf({ mode: rawMode === undefined ? uiProviderMode() : rawMode });
@@ -2463,18 +2478,14 @@
 
     if ($("astModelLabel")) {
       $("astModelLabel").htmlFor = isOpenAi ? "astModel" : "astFreeLive";
-      $("astModelLabel").textContent = isOpenAi ? "Модель OpenAI Realtime" : "Модель Gemini Live";
-    }
-    if ($("astModelHint")) {
-      $("astModelHint").textContent = isOpenAi
-        ? "Выберите модель из списка или введите название вручную."
-        : "В списке только модели с бесплатным тарифом. Поиск работает через RSS без Google Search.";
+      $("astModelLabel").textContent = isOpenAi ? "Модель OpenAI" : "Модель Gemini Live";
     }
     const modelNow = isOpenAi ? (cfgAst.openaiModel || prov.defaultModel || "") : (cfgAst.geminiModel || GEMINI_MODEL);
     if ($("astModel") && (changed || (o.populate && !saveTimer)) && document.activeElement !== $("astModel")) {
       $("astModel").value = modelNow;
     }
     if (isOpenAi) fillModelSelect($("astOpenAiModel"), prov.models, $("astModel")?.value.trim() || modelNow);
+    updateOpenAiModelHint(isOpenAi);
     $("astModel").hidden = !isOpenAi;
     $("astFreeLive").hidden = isOpenAi;
     const freeAgent = !isOpenAi && !hideKey;
@@ -2936,13 +2947,14 @@
         cloud:"облачная модель",
         chatgpt_oauth_realtime:"ChatGPT Realtime (OAuth)",
         chatgpt_oauth_codex:"ChatGPT Codex + TTS (OAuth)",
+        openai_live:"GPT-Live-1.2 (API)",
         gemini_text:"текст в Gemini",
         live:(c.mode === "openai" ? "OpenAI Realtime" : "Gemini Live")
       })[ast.lastRoute];
       const info = [];
       if (c.mode === "openai") {
         if (!c.openaiApiKeySet) info.push("Нужен ключ OpenAI");
-        else info.push("OpenAI Realtime");
+        else info.push(c.openaiModel === "gpt-live-1.2" ? "GPT-Live-1.2 (API)" : "OpenAI Realtime");
       } else if (c.mode && c.mode !== "gemini") {
         info.push("Встроенный ассистент отключён");
       } else if (c.routing === "chatgpt_oauth") {
@@ -4045,12 +4057,14 @@
   if ($("astOpenAiModel")) {
     $("astOpenAiModel").addEventListener("change", () => {
       if ($("astModel") && $("astOpenAiModel").value) $("astModel").value = $("astOpenAiModel").value;
+      updateOpenAiModelHint(true);
     });
   }
   if ($("astModel")) {
     $("astModel").addEventListener("change", () => {
       if (providerOf({ mode: uiProviderMode() }) !== "openai") return;
       fillModelSelect($("astOpenAiModel"), providerEntry("openai").models, $("astModel").value.trim());
+      updateOpenAiModelHint(true);
     });
   }
 
@@ -6263,6 +6277,8 @@
 
   async function runAssistantTest(provider, body, targetEl) {
     const pid = provider === "openai" ? "openai" : (provider === "chatgpt_oauth" ? "chatgpt_oauth" : "gemini");
+    const live = pid === "openai" && body?.openaiModel === "gpt-live-1.2";
+    if (live && !window.confirm("Открыть короткую платную сессию GPT-Live-1.2 для проверки связи? Звук с микрофона не передаётся.")) return null;
     const label = pid === "chatgpt_oauth"
       ? "ChatGPT OAuth"
       : (providerEntry(pid).label || (pid === "openai" ? "OpenAI Realtime" : "Gemini Live"));
@@ -6279,9 +6295,14 @@
       if (isBanner) showToast(text, failed, failed ? "cross" : "check");
     };
     try {
-      const r = await api("/api/assistant/test", "POST", Object.assign({ provider: pid }, body || {}));
+      const request = Object.assign({ provider: pid }, body || {});
+      if (live) request.confirmLive = true;
+      const r = await api("/api/assistant/test", "POST", request);
       if (r.ok) {
-        if (pid === "chatgpt_oauth") {
+        if (live && r.model !== body.openaiModel) {
+          show("Станция не подтвердила запуск GPT-Live-1.2", "err", true);
+          return null;
+        } else if (pid === "chatgpt_oauth") {
           const msg = r.note
             ? `ChatGPT OAuth работает (${r.latencyMs} мс) · ${r.note}`
             : `ChatGPT Realtime работает (${r.latencyMs} мс)`;
@@ -6885,9 +6906,12 @@
   }
 
   if ($("btnTestAlice")) {
-    $("btnTestAlice").addEventListener("click", () => {
+    $("btnTestAlice").addEventListener("click", async () => {
       const pid = isChatGptOAuthActive() ? "chatgpt_oauth" : providerOf({ mode: uiProviderMode() });
-      runAssistantTest(pid, buildAssistantTestBody(pid, "ast"), $("aliceTestResult"));
+      $("btnTestAlice").disabled = true;
+      try {
+        await runAssistantTest(pid, buildAssistantTestBody(pid, "ast"), $("aliceTestResult"));
+      } finally { $("btnTestAlice").disabled = false; }
     });
   }
   if ($("btnOpenWizard")) $("btnOpenWizard").addEventListener("click", () => openWizard(1));
