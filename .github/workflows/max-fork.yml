@@ -36,9 +36,16 @@ jobs:
           [[ "$GITHUB_REF_NAME" =~ ^v2\.0\.46-fork\.[1-9][0-9]*$ ]]
           test "$(git ls-remote origin refs/heads/develop | cut -f1)" = "$(git rev-parse HEAD)"
           signer=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          for apk in firmware/*.apk; do
-            "$signer" verify --min-sdk-version 28 --max-sdk-version 28 --print-certs "$apk" |
-              grep -Fx 'Signer #1 certificate SHA-256 digest: 77659745b9d1f6f4c56f6ab8655927c37dbc498799e98dacb6bfa99ead53b0d8'
+          expected=77659745b9d1f6f4c56f6ab8655927c37dbc498799e98dacb6bfa99ead53b0d8
+          for apk in firmware/OpenStation{Launcher,IME}.apk; do
+            # В Build Tools 37 префикс «Signer #1» сменился на «V2 Signer:».
+            certs=$("$signer" verify --min-sdk-version 28 --max-sdk-version 28 --print-certs "$apk")
+            digest=$(awk '/certificate SHA-256 digest:/ {print $NF}' <<< "$certs" | sort -u)
+            if [[ "$digest" != "$expected" ]]; then
+              echo "::error::Не подтверждён единственный сертификат автора для $apk ($signer)"
+              exit 1
+            fi
+            echo "$apk: SHA-256 сертификата $digest"
           done
       - name: Проверить откат, голосовые модули, пульт и веб-панель
         run: |
