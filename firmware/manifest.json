@@ -1,0 +1,33 @@
+{
+  "name": "OpenStation Max",
+  "edition": "OpenStation Max",
+  "device": "yandexstation_2",
+  "channel": "max",
+  "isBeta": true,
+  "autonomous": true,
+  "version": "2.0.46",
+  "forkBuild": "v2.0.46-fork.1",
+  "sourceCommit": "e54771d922098853a207a02a855efb65bb864469",
+  "buildTimeUtc": "2026-12-28T00:14:01Z",
+  "files": {
+    "launcher": {
+      "fileName": "OpenStationLauncher.apk",
+      "size": 32202982,
+      "sha256": "467a0e8d82772dcd719fd45eb71dd3d748353d880428588e34e01481b5fdc559",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationLauncher.apk"
+    },
+    "ime": {
+      "fileName": "OpenStationIME.apk",
+      "size": 685999,
+      "sha256": "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationIME.apk"
+    },
+    "daemon": {
+      "fileName": "openstationd",
+      "size": 18604696,
+      "sha256": "7565e4741bdddaa4bef19957770d023ee287e524fdce664f38c18109da8bb302",
+      "url": "https://github.com/alexey-marochkin/OPENSTATION/releases/download/v2.0.46-fork.1/openstationd"
+    }
+  },
+  "changelog": "v2.0.46-fork.1: тестовая служба Max. Запуск ChatGPT Realtime, экспериментальный GPT-Live по явному выбору, штатный экран подключения пульта на ТВ. Лаунчер и клавиатура без изменений."
+}
