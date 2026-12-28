@@ -386,6 +386,9 @@
     if (patch.openaiDelivery && saved?.openaiDelivery !== patch.openaiDelivery) {
       throw new Error("Станция не подтвердила интонацию");
     }
+    if (patch.openaiOauthStandby !== undefined && saved?.openaiOauthStandby !== patch.openaiOauthStandby) {
+      throw new Error("Станция не подтвердила настройку фоновой сессии ChatGPT");
+    }
     if (patch.openaiModel && saved?.openaiModel !== patch.openaiModel) {
       throw new Error("Станция не подтвердила выбранную модель OpenAI. Проверьте версию прошивки.");
     }
@@ -394,6 +397,25 @@
     const s = await api("/api/status");
     applyTelemetry(s, populateInputs);
     return s;
+  }
+  // Переключатель хранит выбор пользователя, а готовность сессии сообщает станция.
+  function renderOauthStandby(config, info) {
+    const toggle = $("astOauthStandby");
+    if (!toggle.disabled && $("btnRetryOauthStandby").hidden) toggle.checked = config.openaiOauthStandby === true;
+    const phase = ({
+      off: "Подготовка выключена", paused: "Подготовка приостановлена", connecting: "Подключение…",
+      ready: "Сессия готова", active: "Идёт диалог", backoff: "Ожидание повторного подключения"
+    })[info?.state] || "Состояние подготовки неизвестно";
+    const parts = [phase];
+    if (Number.isFinite(info?.hits)) parts.push(`Запусков с готовой сессией: ${info.hits}`);
+    if (Number.isFinite(info?.lastReadyMs) && info.lastReadyMs >= 0) {
+      const kind = info.lastWarm ? "с подготовкой" : "без подготовки";
+      parts.push(`Последний запуск: ${info.lastReadyMs}\u00a0мс от активации до готовности (${kind})`);
+    }
+    const status = $("astOauthStandbyStatus");
+    const text = parts.join(" · ");
+    if (status.textContent !== text) status.textContent = text;
+    $("astOauthStandbyPaused").hidden = info?.state !== "paused";
   }
   let cgOauthPollTimer = null;
   let cgOauthPollSeq = 0;
@@ -2941,6 +2963,7 @@
         }
       }
       renderChatGptOAuth(ast.chatgptOAuth);
+      renderOauthStandby(c, ast.oauthStandby);
       const last = ({
         local:"станция",
         pc:"домашний ПК",
@@ -4026,6 +4049,30 @@
     scheduleConfigPush("assistantDelivery");
   });
   $("btnRetryDelivery").addEventListener("click", () => pushConfig());
+
+  // Сохраняем только этот флаг. Ошибка не должна приводить к включению при сохранении других настроек.
+  async function saveOauthStandby() {
+    const toggle = $("astOauthStandby");
+    if (toggle.disabled) return;
+    toggle.disabled = true;
+    $("btnRetryOauthStandby").hidden = true;
+    $("astOauthStandbyError").textContent = "";
+    try {
+      const saved = await pushPartialConfig({assistant: {openaiOauthStandby: toggle.checked}});
+      if (!saved) {
+        $("astOauthStandbyError").textContent = "Настройка фоновой сессии не сохранена.";
+        $("btnRetryOauthStandby").hidden = false;
+      }
+    } finally { toggle.disabled = false; }
+  }
+  $("astOauthStandby").addEventListener("change", e => {
+    if (e.target.checked && !window.confirm("Включить подготовку Realtime?\n\n" + $("astOauthStandbyHint").textContent)) {
+      e.target.checked = false;
+      return;
+    }
+    saveOauthStandby();
+  });
+  $("btnRetryOauthStandby").addEventListener("click", saveOauthStandby);
 
   function canSyncAssistantChoice() {
     return !saveTimer && !configPushInFlight && !wizardSaves.pending() &&

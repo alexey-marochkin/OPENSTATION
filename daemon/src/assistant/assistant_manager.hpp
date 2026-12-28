@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assistant/assistant_catalog.hpp"
+#include "assistant/chatgpt_standby.hpp"
 #include "assistant/gemini_key_pool.hpp"
 #include "assistant/wake_word.hpp"
 #include "assistant/conversation_input.hpp"
@@ -78,12 +79,8 @@ struct AssistantCallbacks {
     // Experimental ChatGPT Plus/Pro OAuth callbacks (primary: native OpenAI Realtime voice via
     // ephemeral client_secrets; fallback: Codex Responses + Russian TTS).
     std::function<bool()> is_chatgpt_oauth_logged_in;
-    std::function<bool(const AssistantConfig& cfg,
-                       std::string& out_key,
-                       std::string& out_model,
-                       std::vector<std::string>& out_connect_hosts,
-                       std::string& out_err,
-                       const std::atomic<bool>* abort_req)> mint_chatgpt_realtime_key;
+    ChatGptStandby::Login chatgpt_login_generation;
+    ChatGptStandby::Mint mint_chatgpt_realtime_key;
     std::function<void(const std::string& reason)> mark_chatgpt_realtime_unavailable;
     std::function<bool(const std::vector<int16_t>& pcm,
                        std::string& out_text,
@@ -148,6 +145,7 @@ public:
     void clear_dialog();
     bool announce_update(const std::string& text);
     void invalidate_warm_gemini(bool reset_backoff = false);
+    void invalidate_chatgpt_standby() { oauth_standby_.invalidate(); }
     void on_gemini_route_ready(const std::string& api_key, const std::string& ip, bool changed, bool fresh);
     bool gemini_warm_ready() const { return warm_ready_flag_.load(); }
     std::string effective_gemini_live_model(const std::string& model) const {
@@ -413,6 +411,7 @@ private:
     std::string last_announce_text_;
     int64_t last_announce_ms_ = 0;
 
+    ChatGptStandby oauth_standby_;
     // Pre-warmed standby Gemini Live WebSocket (already past setupComplete) for instant wake response.
     struct WarmGeminiState {
         std::unique_ptr<TlsWsClient> ws;

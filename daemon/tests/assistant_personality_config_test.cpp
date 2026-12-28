@@ -24,6 +24,15 @@ int main() {
 
     DaemonConfig defaults;
     {
+        assert(!defaults.assistant.openai_oauth_standby);
+        DaemonConfig enabled, copy;
+        enabled.assistant.openai_oauth_standby = true;
+        copy.from_json(enabled.to_json());
+        assert(copy.assistant.openai_oauth_standby);
+        copy.from_json(defaults.to_json());
+        assert(!copy.assistant.openai_oauth_standby);
+    }
+    {
         TestDirectory temp("settings");
         DaemonConfig live;
         live.path = temp.path() + "/settings.json";

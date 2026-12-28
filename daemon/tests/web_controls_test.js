@@ -727,6 +727,12 @@ test("assistant choices round-trip across both ChatGPT logins and tolerate stale
   assert.throws(() => verifyAssistantSave({config:{assistant:{mode:"gemini"}}}, assistantSelection("openai")));
   assert.throws(() => verifyAssistantSave({config:{assistant:{openaiApiKeySet:false}}}, {openaiApiKey:"test"}));
   assert.throws(() => verifyAssistantSave({config:{assistant:{openaiModel:"gpt-realtime-2.1-mini"}}}, {openaiModel:"gpt-live-1.2"}));
+  for (const openaiOauthStandby of [true, false]) {
+    const patch = {openaiOauthStandby};
+    verifyAssistantSave({config:{assistant:patch}}, patch);
+    assert.throws(() => verifyAssistantSave({config:{assistant:{}}}, patch));
+    assert.throws(() => verifyAssistantSave({config:{assistant:{openaiOauthStandby:!openaiOauthStandby}}}, patch));
+  }
 });
 
 test("Проверка Live требует согласия на платную сессию и подтверждения модели, OAuth не меняется", async () => {
@@ -1044,6 +1050,31 @@ test("microphone status distinguishes playback, loopback and an idle echo estima
   const native = label({...e, backend:"stock_yandex_vqe_7mic_hwref", aecEngine:"Yandex VQE (installed library)"});
   assert.match(native, /Заводская Yandex VQE.*7 микрофонов.*обратная связь динамиков/);
   assert.doesNotMatch(native, /AAudio|AEC3|NS2|ERLE/);
+});
+
+test("Подготовка ChatGPT OAuth: статус станции отделён от настройки и времени ответа", () => {
+  const nodes = {astOauthStandby:{}, btnRetryOauthStandby:{hidden:true}, astOauthStandbyStatus:{}, astOauthStandbyPaused:{}};
+  const render = vm.runInNewContext(fragment("app.js", "function renderOauthStandby(", "let cgOauthPollTimer") +
+    "\nrenderOauthStandby", {$: id => nodes[id]});
+  const status = nodes.astOauthStandbyStatus;
+  render({});
+  assert.equal(nodes.astOauthStandby.checked, false);
+  assert.match(status.textContent, /неизвестно/);
+  const config = {openaiOauthStandby:true};
+  for (const [state, label] of Object.entries({off:"выключена", paused:"приостановлена", connecting:"Подключение",
+    ready:"Сессия готова", active:"Идёт диалог", backoff:"повторного подключения"})) {
+    render(config, {state, hits:0, lastReadyMs:-1, lastWarm:false});
+    assert.equal(nodes.astOauthStandby.checked, true);
+    assert.equal(nodes.astOauthStandbyPaused.hidden, state !== "paused");
+    assert.ok(status.textContent.includes(label), state);
+    assert.match(status.textContent, /готовой сессией: 0/);
+    assert.doesNotMatch(status.textContent, /мс|без подготовки/);
+  }
+  render(config, {state:"active", hits:3, lastReadyMs:0, lastWarm:true});
+  assert.match(status.textContent, /готовой сессией: 3.*Последний запуск: 0\sмс от активации до готовности \(с подготовкой\)/);
+  render(config, {state:"ready", hits:3, lastReadyMs:1470, lastWarm:false});
+  assert.match(status.textContent, /1470\sмс .*\(без подготовки\)/);
+  assert.doesNotMatch(status.textContent, /ответ/);
 });
 
 test("ChatGPT OAuth status shows reconnect/errors, stops stale polls, and uses refreshStatus", async () => {

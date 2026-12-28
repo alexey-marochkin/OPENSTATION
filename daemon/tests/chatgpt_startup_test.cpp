@@ -1,12 +1,12 @@
 #include "assistant/chatgpt_oauth.hpp"
 #include "assistant/proxy_selector.hpp"
 #include "net/http_client.hpp"
+#include "test_directory.hpp"
 
 #include <algorithm>
 #include <cassert>
-#include <cstdlib>
+#include <fstream>
 #include <iostream>
-#include <unistd.h>
 
 using namespace openstation;
 using namespace openstation::chatgpt_oauth;
@@ -17,28 +17,24 @@ std::function<HttpClientResponse(const HttpClientRequest&)> transport;
 
 // Временная фиктивная запись OAuth, одинаковая для всех проверок. К сети тест не подключается.
 struct Fixture {
+    TestDirectory dir{"chatgpt-startup"};
+    const std::string path = dir.path() + "/oauth.json";
     ChatGptOAuthManager manager;
     std::string key, model, error;
     std::vector<std::string> hosts;
     std::atomic<bool> cancel{false};
 
     // Используем только временный файл текущего теста, без реального хранилища учётных данных.
-    Fixture() {
-        char path[] = "/tmp/openstation-startup-XXXXXX";
-        const int file = mkstemp(path);
-        assert(file >= 0);
-        constexpr char json[] = R"({"access_token":"test","account_id":"fake"})";
-        assert(write(file, json, sizeof(json) - 1) == sizeof(json) - 1);
-        close(file);
+    explicit Fixture(const char* tokens = R"({"access_token":"test","account_id":"fake"})") {
+        std::ofstream(path) << tokens;
         manager.init(path);
-        unlink(path);
         assert(manager.is_logged_in());
     }
 
     // Вызываем рабочий путь выдачи ключа с подменённым HTTP-транспортом.
-    bool mint(const std::string& proxy = "smart-auto") {
+    bool mint(const std::string& proxy = "smart-auto", bool standby = false) {
         return manager.mint_realtime_ephemeral_key(kDefaultRealtimeModel, "marin", proxy,
-                                                   key, model, hosts, error, &cancel);
+                                                   key, model, hosts, error, &cancel, standby);
     }
 };
 
@@ -161,6 +157,64 @@ void test_abort() {
     }
 }
 
+// Обычный запуск обновляет токены, но не теряет поколение. Резерв не запускает ротацию даже после 401.
+void test_standby_refresh() {
+    Fixture f(R"({"access_token":"old","refresh_token":"test-refresh","expires_at":1,"account_id":"fake"})");
+    const auto first = f.manager.login_generation();
+    assert(first != 0);
+    int calls = 0;
+    transport = [&](const HttpClientRequest& req) {
+        auto resp = success();
+        if (++calls == 1) {
+            assert(req.url == kOAuthTokenUrl);
+            resp.status_code = 200;
+            resp.body = R"({"access_token":"new","refresh_token":"rotated","expires_in":3600})";
+        } else {
+            assert(req.url == kCodexRealtimeClientSecretsUrl);
+            assert(req.headers.at("Authorization") == "Bearer new");
+            if (calls == 3) resp.status_code = 401;
+        }
+        return resp;
+    };
+    assert(!f.mint("direct", true) && f.error == "standby_refresh_required" && calls == 0);
+    assert(f.mint("direct") && calls == 2 && f.manager.login_generation() == first);
+    assert(!f.mint("direct", true) && f.error == "standby_refresh_required" && calls == 3);
+    assert(f.manager.login_generation() == first && f.mint("direct", true) && calls == 4);
+    f.manager.init(f.path);
+    assert(f.manager.login_generation() > first);
+    f.manager.logout();
+    assert(f.manager.login_generation() == 0);
+    f.manager.init(f.path);
+    assert(f.manager.login_generation() == 0);
+}
+
+// Ошибка или отмена в фоне не блокирует следующий активный диалог; уже действующий cooldown сохраняется.
+void test_standby_isolation() {
+    Fixture f;
+    const auto first = f.manager.login_generation();
+    int calls = 0;
+    transport = [&](const HttpClientRequest& req) {
+        assert(req.url == kCodexRealtimeClientSecretsUrl && req.abort_req == &f.cancel);
+        auto resp = success();
+        if (++calls == 1) resp.status_code = 403;
+        if (calls == 2) f.cancel = true;
+        if (calls == 4) f.manager.init(f.path);
+        return resp;
+    };
+    assert(!f.mint("direct", true) && calls == 1);
+    assert(!f.mint("direct", true) && calls == 2 && f.error == "Отменено");
+    assert(f.manager.login_generation() == first && f.key.empty() && f.hosts.empty());
+    assert(f.manager.status_json().get("realtimeState")->as_str() == "unknown");
+    f.cancel = false;
+    assert(f.mint("direct") && calls == 3);
+    assert(!f.mint("direct", true) && calls == 4 && f.key.empty() && f.hosts.empty());
+    assert(f.manager.login_generation() > first);
+    f.manager.mark_realtime_unavailable("cooldown");
+    assert(!f.mint("direct", true) && f.error == "cooldown" && calls == 4);
+    f.manager.stop();
+    assert(f.manager.login_generation() == 0);
+}
+
 // Ограничение подключения к серверу ключей не должно менять другие вызовы OAuth.
 void test_transcription_unchanged() {
     Fixture f;
@@ -185,7 +239,8 @@ namespace openstation {
 // Только заглушки: в этом тестовом исполняемом файле нет сетевого транспорта и DNS.
 HttpClientResponse http_perform(const HttpClientRequest& req) { return transport(req); }
 std::string cached_proxy_address(const std::string&) { return {}; }
-std::string url_encode(const std::string&) { assert(false); return {}; }
+// Для обновления используем только фиктивные значения из тестовой записи.
+std::string url_encode(const std::string& s) { return s; }
 
 } // namespace openstation
 
@@ -195,6 +250,8 @@ int main() {
     test_cold_and_warm_startup();
     test_fixed_routes_and_failure();
     test_abort();
+    test_standby_refresh();
+    test_standby_isolation();
     test_transcription_unchanged();
     std::cout << "chatgpt_startup_test PASSED\n";
 }

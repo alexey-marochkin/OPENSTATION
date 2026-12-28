@@ -647,6 +647,13 @@ bool ChatGptOAuthManager::is_logged_in() const {
     return !tokens_.access_token.empty() || !tokens_.refresh_token.empty();
 }
 
+// Для сравнения резервов достаточно поколения входа: сами токены и данные аккаунта не покидают менеджер.
+uint64_t ChatGptOAuthManager::login_generation() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (stopping_.load() || (tokens_.access_token.empty() && tokens_.refresh_token.empty())) return 0;
+    return auth_epoch_;
+}
+
 json::Value ChatGptOAuthManager::status_json() const {
     using json::Value;
     std::lock_guard<std::mutex> lk(mu_);
@@ -915,9 +922,11 @@ std::vector<std::string> ChatGptOAuthManager::fetch_available_models(const std::
     return models;
 }
 
+// При новом входе меняем поколение, при обновлении токенов того же аккаунта сохраняем его.
 bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
                                                uint64_t expected_epoch,
-                                               std::string& out_err) {
+                                               std::string& out_err,
+                                               bool refresh) {
     if (!tok_json.is_obj()) {
         out_err = "Некорректный ответ токена OpenAI";
         return false;
@@ -944,7 +953,6 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
     parse_jwt_claims(new_at, c_at);
     if (!new_it.empty()) parse_jwt_claims(new_it, c_id);
 
-    std::string log_email, log_plan, log_acc;
     bool saved = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -952,7 +960,7 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
             out_err = "Сессия авторизации отменена.";
             return false;
         }
-        TokenState next = tokens_;
+        TokenState next = refresh ? tokens_ : TokenState{};
         next.access_token = new_at;
         if (!new_rt.empty()) next.refresh_token = new_rt;
         if (!new_it.empty()) next.id_token = new_it;
@@ -970,15 +978,14 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
         else if (exp > 0) next.expires_at = exp;
         else next.expires_at = epoch_now() + 3600;
 
-        log_email = next.email;
-        log_plan = next.plan_type;
-        log_acc = next.account_id;
-
+        if (!refresh || (!tokens_.account_id.empty() && next.account_id != tokens_.account_id)) ++auth_epoch_;
         tokens_ = std::move(next);
-        poll_pending_ = false;
-        poll_user_code_.clear();
-        poll_error_.clear();
-        poll_expires_at_ = 0;
+        if (!refresh) {
+            poll_pending_ = false;
+            poll_user_code_.clear();
+            poll_error_.clear();
+            poll_expires_at_ = 0;
+        }
         realtime_state_ = "unknown";
         realtime_hint_.clear();
         realtime_unavail_until_ = 0;
@@ -988,10 +995,9 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
         saved = save_locked();
     }
     if (!saved) {
-        LOGW("ChatGptOAuth", "Logged in, but failed to persist token file %s", token_path_.c_str());
+        LOGW("ChatGptOAuth", "Logged in, but failed to persist token file");
     }
-    LOGI("ChatGptOAuth", "Logged in (email=%s, plan=%s, account=%.8s...)",
-         log_email.c_str(), log_plan.c_str(), log_acc.c_str());
+    LOGI("ChatGptOAuth", "%s", refresh ? "OAuth token refreshed" : "Logged in");
     return true;
 }
 
@@ -1069,7 +1075,7 @@ bool ChatGptOAuthManager::start_device_login(const std::string& proxy_mode,
     poll_thread_ = std::thread(&ChatGptOAuthManager::poll_loop, this,
                                device_auth_id, user_code, interval_sec, steady_deadline,
                                sanitize_proxy(proxy_mode), login_epoch);
-    LOGI("ChatGptOAuth", "Started device login: code=%s interval=%ds", user_code.c_str(), interval_sec);
+    LOGI("ChatGptOAuth", "Started device login: interval=%ds", interval_sec);
     return true;
 }
 
@@ -1137,7 +1143,7 @@ void ChatGptOAuthManager::poll_loop(std::string device_auth_id,
                 return;
             }
             Value tj;
-            if (!json::Parser::parse(tok_body, tj) || !apply_token_response(tj, expected_epoch, tok_err)) {
+            if (!json::Parser::parse(tok_body, tj) || !apply_token_response(tj, expected_epoch, tok_err, false)) {
                 std::lock_guard<std::mutex> lk(mu_);
                 poll_pending_ = false;
                 poll_error_ = tok_err.empty() ? "Не удалось разобрать токен OpenAI" : tok_err;
@@ -1242,7 +1248,7 @@ bool ChatGptOAuthManager::ensure_valid_access_token(const std::string& proxy_mod
         return false;
     }
     json::Value tj;
-    if (!json::Parser::parse(body, tj) || !apply_token_response(tj, expected_epoch, out_err)) {
+    if (!json::Parser::parse(body, tj) || !apply_token_response(tj, expected_epoch, out_err, true)) {
         if (out_err.empty()) out_err = "Ошибка разбора обновлённого токена ChatGPT";
         return false;
     }
@@ -1273,6 +1279,7 @@ void ChatGptOAuthManager::reset_realtime_availability() {
     learned_codex_model_.clear();
 }
 
+// Фоновый вызов использует только готовый access token: отмена не может потерять ротированный refresh token.
 bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& requested_model,
                                                       const std::string& voice,
                                                       const std::string& proxy_mode,
@@ -1280,17 +1287,29 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
                                                       std::string& out_effective_model,
                                                       std::vector<std::string>& out_connect_hosts,
                                                       std::string& out_err,
-                                                      const std::atomic<bool>* abort_req) {
+                                                      const std::atomic<bool>* abort_req,
+                                                      bool standby) {
     out_key.clear();
     out_effective_model = canonical_realtime_model(requested_model);
     out_connect_hosts.clear();
     out_err.clear();
 
+    uint64_t generation = 0;
+    std::string tok, acc;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        generation = auth_epoch_;
         if (realtime_unavail_until_ > steady_now_s()) {
             out_err = realtime_hint_.empty() ? "Realtime voice временно в режиме Codex fallback" : realtime_hint_;
             return false;
+        }
+        if (standby) {
+            if (tokens_.access_token.empty() || (tokens_.expires_at > 0 && epoch_now() + 120 >= tokens_.expires_at)) {
+                out_err = "standby_refresh_required";
+                return false;
+            }
+            tok = tokens_.access_token;
+            acc = tokens_.account_id;
         }
     }
 
@@ -1304,12 +1323,15 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
     for (size_t p_idx = 0; p_idx < payload_attempts.size(); ++p_idx) {
         if (p_idx == 1 && out_effective_model == "gpt-realtime-1.5") continue;
         for (int attempt = 0; attempt < 2; ++attempt) {
-            if (abort_req && abort_req->load()) {
+            if (stopping_.load() || (abort_req && abort_req->load())) {
                 out_err = "Отменено";
                 return false;
             }
-            std::string tok, acc;
-            if (!ensure_valid_access_token(proxy_mode, tok, acc, out_err, attempt == 1, abort_req)) {
+            if (!standby && !ensure_valid_access_token(proxy_mode, tok, acc, out_err, attempt == 1, abort_req)) {
+                return false;
+            }
+            if (generation != login_generation()) {
+                out_err = "Отменено";
                 return false;
             }
             int status = 0;
@@ -1318,6 +1340,15 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
             if (!perform_post(kCodexRealtimeClientSecretsUrl, "api.openai.com", proxy_mode,
                               "application/json", payload_attempts[p_idx], tok, acc, false,
                               10000, 32 * 1024, abort_req, status, resp_body, out_err, &hosts)) {
+                return false;
+            }
+            if (generation != login_generation() || (abort_req && abort_req->load())) {
+                out_err = "Отменено";
+                return false;
+            }
+            // Не подменяем фоновую модель и не переводим основной маршрут в пятиминутный fallback.
+            if (standby && status != 200 && status != 201) {
+                out_err = status == 401 ? "standby_refresh_required" : "ChatGPT Realtime client_secrets HTTP " + std::to_string(status);
                 return false;
             }
             if (status == 401 && attempt == 0) continue;
@@ -1329,18 +1360,19 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
                     if (!server_model.empty()) out_effective_model = server_model;
                     else if (p_idx == 1) out_effective_model = "gpt-realtime-1.5";
                     out_connect_hosts = std::move(hosts);
-                    {
+                    if (!standby) {
                         std::lock_guard<std::mutex> lk(mu_);
                         realtime_state_ = "ready";
                         realtime_hint_.clear();
                         realtime_unavail_until_ = 0;
                     }
-                    LOGI("ChatGptOAuth", "Minted Realtime ephemeral key (model=%s, hosts=%zu)",
-                         out_effective_model.c_str(), out_connect_hosts.size());
+                    LOGI("ChatGptOAuth", "Minted Realtime ephemeral key (standby=%d, hosts=%zu)",
+                         standby ? 1 : 0, out_connect_hosts.size());
                     return true;
                 }
                 out_err = "ChatGPT вернул client_secrets без ключа ek_";
                 LOGW("ChatGptOAuth", "Unexpected client_secrets payload (HTTP %d)", status);
+                if (standby) return false;
                 break;
             }
             if ((status == 400 || status == 404 || status == 422) && p_idx + 1 < payload_attempts.size()) {

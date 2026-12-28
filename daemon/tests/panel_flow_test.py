@@ -616,6 +616,58 @@ def assistant_connection(browser):
         print("OK assistant retry, key, subscription, wizard and reload", w, h)
 
 
+def oauth_standby(browser):
+    for w, h in [(320, 568), (1280, 800)]:
+        ui = Panel(browser, w, h)
+        cfg = ui.status["config"]["assistant"]
+        cfg.update(mode="gemini", routing="chatgpt_oauth", enabled=True, wakeWordEnabled=True, openaiOauthVoice="coral")
+        ui.status["assistant"].update(providers=[{"id": "gemini"}, {"id": "openai"}], chatgptOAuth={"loggedIn": True},
+                                     oauthStandby=dict(state="off", hits=0, lastReadyMs=-1, lastWarm=False))
+        p = ui.page
+        p.reload()
+        ui.navigate("alice")
+        toggle = p.get_by_role("checkbox", name="Готовить сессию Realtime заранее")
+        retry = p.locator("#btnRetryOauthStandby")
+        assert toggle.is_visible() and not toggle.is_checked()
+        hint = p.locator("#astOauthStandbyHint").inner_text()
+        assert "сессию ChatGPT в фоне" in hint and "лимиты подписки" in hint and "не передаются" in hint
+        warnings = []
+        p.once("dialog", lambda d: (warnings.append(d.message), d.dismiss()))
+        toggle.press("Space")
+        assert hint in warnings[0] and not toggle.is_checked() and not ui.writes("config")
+        ui.ignore_config = True
+        p.once("dialog", lambda d: d.accept())
+        toggle.check()
+        retry.wait_for()
+        assert "не сохранена" in p.locator("#astOauthStandbyError").inner_text()
+        ui.status["assistant"]["oauthStandby"]["state"] = "paused"
+        p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
+        assert toggle.is_checked() and "обновить токен" in p.locator("#astOauthStandbyPaused").inner_text()
+        ui.ignore_config = False
+        retry.click()
+        p.wait_for_function("() => !astOauthStandby.disabled && btnRetryOauthStandby.hidden")
+        assert ui.writes("config") == [{"assistant": {"openaiOauthStandby": True}}] * 2
+        assert cfg["openaiOauthVoice"] == "coral"
+        p.reload()
+        ui.navigate("alice")
+        assert toggle.is_checked() and p.locator("#astOauthStandbyPaused").is_visible()
+        ui.status["assistant"]["oauthStandby"].update(state="ready", hits=2, lastReadyMs=42, lastWarm=True)
+        p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
+        assert p.locator("#astOauthStandbyPaused").is_hidden()
+        assert "42\u00a0мс" in p.locator("#astOauthStandbyStatus").text_content()
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+        toggle.uncheck()
+        p.wait_for_function("() => !astOauthStandby.disabled && btnRetryOauthStandby.hidden")
+        assert ui.writes("config")[-1] == {"assistant": {"openaiOauthStandby": False}}
+        for mode in ["openai", "gemini"]:
+            p.select_option("#astMode", mode)
+            p.wait_for_function("() => astSaveStatus.dataset.phase === 'saved'")
+            assert p.locator("#astOauthStandbyRow").is_hidden()
+            assert "openaiOauthStandby" not in ui.writes("config")[-1]["assistant"]
+        ui.close()
+        print("OK ChatGPT OAuth standby, confirmation, retry, telemetry and reload", w, h)
+
+
 def yandex_devices(browser):
     for w, h in [(320, 568), (390, 844), (1280, 800)]:
         ui = Panel(browser, w, h)
@@ -768,6 +820,7 @@ def main():
             remote(browser)
             settings_flow(browser)
             assistant_connection(browser)
+            oauth_standby(browser)
             gemini_free_tier(browser)
             dashboard_playback(browser)
             track_wave_from_search(browser)

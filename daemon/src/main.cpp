@@ -6324,17 +6324,18 @@ int main(int argc, char** argv) {
     acb.is_chatgpt_oauth_logged_in = [&]() -> bool {
         return chatgpt_oauth.is_logged_in();
     };
+    acb.chatgpt_login_generation = [&]() { return chatgpt_oauth.login_generation(); };
     acb.mint_chatgpt_realtime_key = [&](const AssistantConfig& acfg,
                                         std::string& out_key,
                                         std::string& out_model,
                                         std::vector<std::string>& out_hosts,
                                         std::string& out_err,
-                                        const std::atomic<bool>* abort_req) -> bool {
+                                        const std::atomic<bool>* abort_req, bool standby) -> bool {
         return chatgpt_oauth.mint_realtime_ephemeral_key(
             acfg.openai_oauth_realtime_model,
             acfg.openai_oauth_voice,
             acfg.openai_oauth_proxy,
-            out_key, out_model, out_hosts, out_err, abort_req);
+            out_key, out_model, out_hosts, out_err, abort_req, standby);
     };
     acb.mark_chatgpt_realtime_unavailable = [&](const std::string& reason) {
         chatgpt_oauth.mark_realtime_unavailable(reason);
@@ -12271,6 +12272,7 @@ fi
 
                 if (wanted.count("assistant") && !keep_secrets) {
                     chatgpt_oauth.logout();
+                    assistant.invalidate_chatgpt_standby();
                 }
                 if (wanted.count("audio") && !wanted.count("plugins")) {
                     plugins.reset_plugin_to_defaults("dsp", keep_secrets);
@@ -13048,6 +13050,7 @@ fi
             }
             if (req.method == "POST" && req.path == "/api/assistant/chatgpt_oauth/logout") {
                 chatgpt_oauth.logout();
+                assistant.invalidate_chatgpt_standby();
                 return HttpResponse::json(chatgpt_oauth.status_json().dump(-1));
             }
             if (req.path.rfind("/api/dictation/", 0) == 0) {

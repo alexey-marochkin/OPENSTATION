@@ -85,6 +85,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/assistant/openai_realtime.cpp
         src/assistant/openai_live.cpp
         src/assistant/chatgpt_oauth.cpp
+        src/assistant/chatgpt_standby.cpp
         src/assistant/giga_ezh_spotter.cpp
         src/assistant/giga_am_asr.cpp
         src/assistant/wake_word.cpp
@@ -637,6 +638,25 @@ if(OPENSTATION_BUILD_TESTS)
 
         openstation_add_test(chatgpt_startup_test tests/chatgpt_startup_test.cpp src/assistant/chatgpt_oauth.cpp)
         target_link_libraries(chatgpt_startup_test PRIVATE Threads::Threads)
+
+        openstation_add_test(chatgpt_standby_test tests/chatgpt_standby_test.cpp
+            src/assistant/chatgpt_standby.cpp src/assistant/openai_realtime.cpp)
+        target_link_libraries(chatgpt_standby_test PRIVATE Threads::Threads)
+        set_tests_properties(chatgpt_standby_test PROPERTIES TIMEOUT 10)
+
+        # Менеджер и протокол настоящие, вместо сетевого транспорта — сценарии с синтетическим PCM.
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT OPENSTATION_PLATFORM_MIDI)
+            openstation_add_test(chatgpt_manager_test tests/chatgpt_manager_probe.cpp
+                src/assistant/assistant_manager.cpp src/assistant/assistant_catalog.cpp
+                src/assistant/chatgpt_standby.cpp src/assistant/openai_live.cpp src/assistant/openai_realtime.cpp
+                src/assistant/gemini_live_parser.cpp src/assistant/wake_word.cpp src/assistant/giga_am_asr.cpp
+                src/assistant/giga_ezh_spotter.cpp src/assistant/offline_asr.cpp src/assistant/agent_runner.cpp
+                src/assistant/proxy_selector.cpp src/net/http_client.cpp src/net/grounded_search.cpp
+                src/net/web_tools.cpp src/config.cpp src/assistant/chatgpt_oauth.cpp src/system/station_helpers.cpp)
+            target_include_directories(chatgpt_manager_test PRIVATE third_party/onnxruntime)
+            target_link_libraries(chatgpt_manager_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads ${CMAKE_DL_LIBS})
+            set_tests_properties(chatgpt_manager_test PROPERTIES TIMEOUT 60)
+        endif()
 
         openstation_add_test(http_connect_timeout_test tests/http_connect_timeout_test.cpp src/net/http_client.cpp)
         target_link_libraries(http_connect_timeout_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)

@@ -791,6 +791,14 @@ static std::string voice_direction(const SessionParams& params) {
         "Задавай уточняющий вопрос, только когда он помогает ответить.\n";
 }
 
+// Новый адаптер получает исходный срок сессии, даже если в session.updated нет expires_at.
+std::string Session::session_update(int64_t expires_at) {
+    expires_at_ = expires_at;
+    Value update = build_session_update();
+    update["event_id"] = Value::make_str(next_event_id());
+    return update.dump(-1);
+}
+
 json::Value Session::build_session_update() const {
     Value session = Value::make_obj();
     session["type"] = Value::make_str("realtime");
@@ -1059,9 +1067,7 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
             if (const Value* e = s->get("expires_at"); e && e->is_num()) expires_at_ = e->as_i64();
         }
         recoverable_errors_ = 0;
-        Value update = build_session_update();
-        update["event_id"] = Value::make_str(next_event_id());
-        append(std::move(update), tx);
+        tx.push_back(session_update(expires_at_));
         return out;
     }
 

@@ -880,6 +880,7 @@ json::Value DaemonConfig::to_json() const {
     ast["openaiOauthVoice"] = Value::make_str(assistant.openai_oauth_voice);
     ast["openaiOauthModel"] = Value::make_str(assistant.openai_oauth_model);
     ast["openaiOauthProxy"] = Value::make_str(assistant.openai_oauth_proxy);
+    ast["openaiOauthStandby"] = Value::make_bool(assistant.openai_oauth_standby);
     {
         Value mn = Value::make_arr();
         for (const auto& s : assistant.memory_notes) mn.push(Value::make_str(s));
@@ -1335,6 +1336,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("openaiOauthVoice"); x && x->is_str() && !x->as_str().empty()) assistant.openai_oauth_voice = x->as_str();
         if (auto* x = ast->get("openaiOauthModel"); x && x->is_str() && !x->as_str().empty()) assistant.openai_oauth_model = x->as_str();
         if (auto* x = ast->get("openaiOauthProxy"); x && x->is_str()) assistant.openai_oauth_proxy = x->as_str();
+        if (auto* x = ast->get("openaiOauthStandby"); x && x->is_bool()) assistant.openai_oauth_standby = x->as_bool();
         if (auto* mn = ast->get("memoryNotes"); mn && mn->is_arr()) {
             assistant.memory_notes.clear();
             for (const auto& item : mn->arr_val) {

@@ -116,7 +116,8 @@ public:
                  bool tls_probe_only = false,
                  const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
                  WsUpgradeInfo* upgrade_info = nullptr,
-                 bool fetch_error_body = false);
+                 bool fetch_error_body = false,
+                 const std::atomic<bool>* cancelled_before_connect = nullptr);
 
     bool send_text(const std::string& text);
     bool send_ping(const std::string& payload = "");
@@ -137,6 +138,7 @@ public:
 
     // Ping frames answered since the last connect(); last_ping_ms() is 0 when none was received.
     uint32_t ping_count() const { return ping_count_.load(); }
+    uint32_t pong_count() const { return pong_count_.load(); }
     int64_t last_ping_ms() const { return last_ping_ms_.load(); }
 
 private:
@@ -153,6 +155,7 @@ private:
     std::atomic<bool> abort_req_{false};
     std::atomic<int> sock_fd_{-1};
     std::atomic<uint32_t> ping_count_{0};
+    std::atomic<uint32_t> pong_count_{0};
     std::atomic<int64_t> last_ping_ms_{0}; // steady clock ms of the last received ping
 
     mutable std::mutex state_mu_;

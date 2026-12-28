@@ -295,6 +295,9 @@ html[data-osm-theme="light"]:not(.os-new-year) .side-nav .tab.active .ico { colo
 html[data-osm-theme="light"] #astSaveStatus[data-phase="failed"] { color:#9b1730; }
 #astKeyRow .btn-accent { align-self:flex-start; margin-top:4px; }
 #assistantRoute :is(.hint,.form-row) { overflow-wrap:anywhere; }
+#astOauthStandbyRow label { display:flex; min-height:44px; margin:0; cursor:pointer; }
+#astOauthStandbyStatus { color:var(--text); }
+#astOauthStandbyError { color:var(--negative); }
 .quick-menu #themeSwitch { margin-bottom:16px; width:100%; gap:9px; }
 .station-actions { display:grid; grid-template-columns:1fr 1.6fr; gap:6px; margin-bottom:6px; }
 .station-actions .btn { padding:8px; justify-content:center; gap:7px; }

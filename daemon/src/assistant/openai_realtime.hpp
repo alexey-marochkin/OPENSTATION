@@ -112,6 +112,9 @@ class Session {
 public:
     explicit Session(const SessionParams& params);
 
+    // Полная настройка при новом подключении или передаче уже созданной сессии из резерва.
+    std::string session_update(int64_t expires_at);
+
     // Parses one server text frame. Appends outgoing frames to tx (session.update
     // after session.created) and returns the LiveEvents for the host in wire order.
     std::vector<live::LiveEvent> on_server_frame(const std::string& raw, int64_t now_ms,

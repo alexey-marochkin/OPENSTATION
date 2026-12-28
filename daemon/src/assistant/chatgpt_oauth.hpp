@@ -94,6 +94,8 @@ public:
     void stop();
 
     bool is_logged_in() const;
+    // Номер текущего входа внутри процесса. Ноль — нет авторизации для резервной сессии.
+    uint64_t login_generation() const;
     json::Value status_json() const;
 
     bool start_device_login(const std::string& proxy_mode, json::Value& out_info, std::string& out_err);
@@ -107,9 +109,9 @@ public:
                                    bool force_refresh = false,
                                    const std::atomic<bool>* abort_req = nullptr);
 
-    // Mints a short-lived OpenAI Realtime ephemeral key (ek_...) using the user's
-    // ChatGPT Plus/Pro OAuth token so the station can run the native speech-to-speech
-    // OpenAI Realtime voice model directly over Smart DNS or direct route.
+    // Выдача временного ключа Realtime по OAuth. В режиме standby не обновляем токены
+    // и не меняем доступность Realtime для обычных запусков. При необходимости обновления
+    // возвращаем standby_refresh_required: следующий активный вызов обновит токен сам.
     bool mint_realtime_ephemeral_key(const std::string& requested_model,
                                      const std::string& voice,
                                      const std::string& proxy_mode,
@@ -117,7 +119,8 @@ public:
                                      std::string& out_effective_model,
                                      std::vector<std::string>& out_connect_hosts,
                                      std::string& out_err,
-                                     const std::atomic<bool>* abort_req = nullptr);
+                                     const std::atomic<bool>* abort_req = nullptr,
+                                     bool standby = false);
     void mark_realtime_unavailable(const std::string& reason);
     void reset_realtime_availability();
     std::vector<std::string> candidate_connect_hosts(const std::string& proxy_mode,
@@ -193,7 +196,7 @@ private:
     std::vector<std::string> fetch_available_models(const std::string& proxy_mode,
                                                     const std::atomic<bool>* abort_req);
     void remember_good_proxy(const std::string& target_host, const std::string& ip);
-    bool apply_token_response(const json::Value& tok_json, uint64_t expected_epoch, std::string& out_err);
+    bool apply_token_response(const json::Value& tok_json, uint64_t expected_epoch, std::string& out_err, bool refresh);
 
     mutable std::mutex mu_;
     std::mutex refresh_mu_;

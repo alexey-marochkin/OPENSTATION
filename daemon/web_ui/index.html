@@ -954,6 +954,19 @@
                   <option value="gpt-realtime">gpt-realtime</option>
                 </select>
               </div>
+              <div class="form-row" id="astOauthStandbyRow">
+                <label class="toggle-row" for="astOauthStandby">
+                  <span>Готовить сессию Realtime заранее</span>
+                  <input type="checkbox" id="astOauthStandby" aria-describedby="astOauthStandbyHint astOauthStandbyStatus" />
+                </label>
+                <div class="hint" id="astOauthStandbyHint">Станция откроет сессию ChatGPT в фоне. Это может расходовать лимиты подписки. До активации звук и история диалога не передаются.</div>
+                <div class="hint" id="astOauthStandbyStatus" role="status">Ожидание данных…</div>
+                <div class="hint" id="astOauthStandbyPaused" hidden>Проверьте вход в ChatGPT, включите ассистента и отклик на имя, отключите MUTE. Если нужно обновить токен, начните обычный диалог.</div>
+                <div class="save-receipt">
+                  <span id="astOauthStandbyError" role="alert"></span>
+                  <button type="button" class="btn btn-sm" id="btnRetryOauthStandby" hidden>Повторить</button>
+                </div>
+              </div>
               <div class="form-row">
                 <label for="astOauthModel">Резервная модель Codex (если Realtime недоступен)</label>
                 <select id="astOauthModel">

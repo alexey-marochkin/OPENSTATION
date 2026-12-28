@@ -1,5 +1,6 @@
 #include "assistant/chatgpt_oauth.hpp"
 #include "assistant/openai_realtime.hpp"
+#include "assistant/tls_ws_client.hpp"
 #include "utils/json_min.hpp"
 
 #include <cassert>
@@ -184,6 +185,16 @@ void test_wav_and_multipart() {
     assert(mp.find("\r\n--BOUNDARY123--\r\n") != std::string::npos);
 }
 
+// Внешняя отмена должна пережить внутренний close() при входе в connect(), до DNS и TLS.
+void test_cancel_before_connect() {
+    TlsWsClient ws;
+    std::atomic<bool> cancel{true};
+    ws.request_abort();
+    std::string err;
+    assert(!ws.connect("localhost", 443, "/", "", err, 10, "", false, {}, nullptr, false, &cancel));
+    assert(err == "aborted" && !ws.is_connected());
+}
+
 void test_proxy_candidates_direct_and_custom() {
     ChatGptOAuthManager mgr;
     const auto d = mgr.candidate_connect_hosts("direct", "api.openai.com");
@@ -201,6 +212,7 @@ int main() {
     test_realtime_client_secret_parsing();
     test_codex_sse_and_tools();
     test_wav_and_multipart();
+    test_cancel_before_connect();
     test_proxy_candidates_direct_and_custom();
     std::cout << "chatgpt_oauth_test PASSED\n";
     return 0;

@@ -524,13 +524,21 @@ bool TlsWsClient::connect(const std::string& host,
                           bool tls_probe_only,
                           const std::vector<std::pair<std::string, std::string>>& extra_headers,
                           WsUpgradeInfo* upgrade_info,
-                          bool fetch_error_body) {
+                          bool fetch_error_body,
+                          const std::atomic<bool>* cancelled_before_connect) {
     close();
     std::lock_guard<std::mutex> lk(state_mu_);
     abort_req_.store(false);
+    // Отмена владельцем могла опередить сброс флага предыдущего соединения.
+    // После этой проверки прерывание снова обслуживает request_abort().
+    if (cancelled_before_connect && cancelled_before_connect->load()) {
+        err_out = "aborted";
+        return false;
+    }
     connected_ip_.clear();
 
     ping_count_.store(0);
+    pong_count_.store(0);
     last_ping_ms_.store(0);
     if (upgrade_info != nullptr) *upgrade_info = WsUpgradeInfo{};
 
@@ -1113,6 +1121,7 @@ WsRecvStatus TlsWsClient::recv_frame(WsFrame& out, int timeout_ms, std::string& 
                     continue;
                 }
                 if (out.opcode == 0x0A) {
+                    pong_count_.fetch_add(1);
                     continue;
                 }
                 if (out.opcode == 0x08) {
