@@ -6,9 +6,9 @@
   "isBeta": true,
   "autonomous": true,
   "version": "2.0.46",
-  "forkBuild": "v2.0.46-fork.1",
-  "sourceCommit": "e54771d922098853a207a02a855efb65bb864469",
-  "buildTimeUtc": "2026-12-28T00:14:01Z",
+  "forkBuild": "v2.0.46-fork.2",
+  "sourceCommit": "eea7ca8475c0b000931835c4a8ec42e743ecec45",
+  "buildTimeUtc": "2026-12-28T01:38:50Z",
   "files": {
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
@@ -24,10 +24,10 @@
     },
     "daemon": {
       "fileName": "openstationd",
-      "size": 18604696,
-      "sha256": "7565e4741bdddaa4bef19957770d023ee287e524fdce664f38c18109da8bb302",
-      "url": "https://github.com/alexey-marochkin/OPENSTATION/releases/download/v2.0.46-fork.1/openstationd"
+      "size": 18624904,
+      "sha256": "4fea5e4065fdbb98ab0676c4b894ebf26b1bb6aa4a454d0ca7a1cf13e3d75dd5",
+      "url": "https://github.com/alexey-marochkin/OPENSTATION/releases/download/v2.0.46-fork.2/openstationd"
     }
   },
-  "changelog": "v2.0.46-fork.1: тестовая служба Max. Запуск ChatGPT Realtime, экспериментальный GPT-Live по явному выбору, штатный экран подключения пульта на ТВ. Лаунчер и клавиатура без изменений."
+  "changelog": "v2.0.46-fork.2: тестовая служба Max. «Дом с Алисой»: статус подключения, плитки устройств по комнатам и настройки доступа. Ассистент получает статус настройки Яндекс Дома отдельно от Home Assistant и может проверить список устройств. Лаунчер и клавиатура без изменений."
 }
