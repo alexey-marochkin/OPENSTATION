@@ -10753,6 +10753,9 @@ fi
         root["ip"] = Value::make_str(local_ip);
         root["uptimeSec"] = Value::make_int(up);
         root["firmwareVersion"] = Value::make_str(kFirmwareVersion);
+#ifdef OPENSTATION_FORK_TAG
+        root["forkBuild"] = Value::make_str(OPENSTATION_FORK_TAG);
+#endif
         root["autonomous"] = Value::make_bool(true);
         root["device"] = Value::make_str(dev_prof.display_name);
         root["platform"] = Value::make_str(dev_prof.platform_tag);
@@ -13108,6 +13111,10 @@ fi
                 return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}", ok ? 200 : 400);
             }
             if (req.method == "POST" && req.path == "/api/assistant/update_announcement") {
+#ifdef OPENSTATION_FORK_TAG
+                // Штатный лаунчер запрашивает озвучку автоматически. Не открываем голосовую сессию при тестовом OTA.
+                return HttpResponse::json("{\"ok\":false}", 409);
+#else
                 if (!openstation::should_show_post_ota_wizard(read_first_line(kPostOtaWizardPath), kFirmwareVersion))
                     return HttpResponse::json("{\"ok\":false}", 409);
                 json::Value v;
@@ -13119,6 +13126,7 @@ fi
                 const std::string prompt = "Прочитай вслух только следующее сообщение, без дополнений: " + text;
                 bool ok = assistant.announce_update(prompt);
                 return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}", ok ? 200 : 409);
+#endif
             }
             if (req.method == "POST" && req.path == "/api/assistant/test") {
                 json::Value v;
@@ -14460,12 +14468,17 @@ fi
                 return HttpResponse::json(sent ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"launcher service unavailable\"}");
             }
             if (req.method == "POST" && req.path == "/api/remote/pair") {
+                json::Value payload = json::Value::make_obj();
+#ifdef OPENSTATION_FORK_TAG
+                // В официальном лаунчере 2.0.46 только setup_remote открывает экран поиска на ТВ.
+                payload["cmd"] = json::Value::make_str("setup_remote");
+#else
                 json::Value v;
                 const bool force = (json::Parser::parse(req.body, v) && v.get("force"))
                     ? v.get("force")->as_bool(true) : true;
-                json::Value payload = json::Value::make_obj();
                 payload["cmd"] = json::Value::make_str("pair_remote");
                 payload["force"] = json::Value::make_bool(force);
+#endif
                 bool sent = ensure_launcher_service_udp(8086) && send_udp_json(8086, payload.dump(-1));
                 leds.trigger_flash(0, 212, 255, 1800);
                 leds.trigger_screen_text("BLE ПУЛЬТ", 0, 212, 255, 4000);

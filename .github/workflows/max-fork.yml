@@ -1,0 +1,67 @@
+name: Max fork candidate
+
+on:
+  push:
+    tags: ['v2.0.46-fork.*']
+
+# Тег собирает кандидата, но не публикует его и не переключает канал.
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    if: github.repository == 'alexey-marochkin/OPENSTATION' && github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            daemon
+            extras/hdmi-max
+            assets/alice/lib/arm64-v8a
+            firmware/manifest.json
+            firmware/OpenStationLauncher.apk
+            firmware/OpenStationIME.apk
+            launcher/app/src/main/java/com/openstation/launcher/MainActivity.kt
+            mobile/app/src/main/assets/mobile-enhancements.js
+            mobile/app/src/main/java/com/openstation/mobile/MainActivity.kt
+            scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Проверить базу и сертификаты APK автора
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v2\.0\.46-fork\.[1-9][0-9]*$ ]]
+          test "$(git ls-remote origin refs/heads/develop | cut -f1)" = "$(git rev-parse HEAD)"
+          signer=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          for apk in firmware/*.apk; do
+            "$signer" verify --min-sdk-version 28 --max-sdk-version 28 --print-certs "$apk" |
+              grep -Fx 'Signer #1 certificate SHA-256 digest: 77659745b9d1f6f4c56f6ab8655927c37dbc498799e98dacb6bfa99ead53b0d8'
+          done
+      - name: Проверить откат, голосовые модули, пульт и веб-панель
+        run: |
+          python3 -m unittest discover -s daemon/tests -p 'ota_*_test.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_max_fork.py'
+          node --test daemon/tests/*_test.js daemon/tests/*_test.cjs
+          cmake -S daemon -B "$RUNNER_TEMP/host" -DOPENSTATION_BUILD_TESTS=ON -DOPENSTATION_ENABLE_SANITIZERS=ON
+          tests=(ota_health_test golden_setup remote_keys_test openai_realtime_test openai_live_test assistant_personality_config_test chatgpt_startup_test chatgpt_oauth_test http_connect_timeout_test live_turn_policy_test)
+          cmake --build "$RUNNER_TEMP/host" -j"$(nproc)" --target "${tests[@]}"
+          ctest --test-dir "$RUNNER_TEMP/host" --output-on-failure --no-tests=error -R "^($(IFS='|'; echo "${tests[*]}"))$"
+      - name: Собрать кандидата для Max (arm64, API 28)
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          if [[ ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358'
+          fi
+          bash scripts/build_max_fork.sh "$GITHUB_REF_NAME" dist
+          python3 scripts/package_max_fork.py "$GITHUB_REF_NAME" "$(git rev-parse HEAD)" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: max-${{ github.ref_name }}
+          path: |
+            dist/openstationd
+            dist/manifest.json
+          if-no-files-found: error
+          retention-days: 14

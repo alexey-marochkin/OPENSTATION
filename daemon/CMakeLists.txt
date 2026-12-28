@@ -212,6 +212,14 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
     )
 
+    # Базовая версия должна совпадать с официальными APK и версией для отката.
+    if(OPENSTATION_FORK_TAG)
+        if(NOT OPENSTATION_FORK_TAG MATCHES "^v[0-9]+[.][0-9]+[.][0-9]+-fork[.][1-9][0-9]*$")
+            message(FATAL_ERROR "Invalid OPENSTATION_FORK_TAG")
+        endif()
+        target_compile_definitions(openstationd PRIVATE OPENSTATION_FORK_TAG="${OPENSTATION_FORK_TAG}")
+    endif()
+
     target_compile_options(openstationd PRIVATE
         -O2
         -Wall
