@@ -9,6 +9,11 @@ from pathlib import Path
 
 REPO = "alexey-marochkin/OPENSTATION"
 VERSION = "2.0.46"
+CHANGES = {
+    "v2.0.46-fork.1": "Запуск ChatGPT Realtime, экспериментальный GPT-Live по явному выбору, штатный экран подключения пульта на ТВ.",
+    "v2.0.46-fork.2": ("«Дом с Алисой»: статус подключения, плитки устройств по комнатам и настройки доступа. "
+                       "Ассистент получает статус настройки Яндекс Дома отдельно от Home Assistant и может проверить список устройств."),
+}
 APKS = {
     "launcher": ("OpenStationLauncher.apk", "467a0e8d82772dcd719fd45eb71dd3d748353d880428588e34e01481b5fdc559"),
     "ime": ("OpenStationIME.apk", "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb"),
@@ -46,8 +51,7 @@ def manifest(tag, source, firmware, daemon):
     return dict(name="OpenStation Max", edition="OpenStation Max", device="yandexstation_2", channel="max",
                 isBeta=True, autonomous=True, version=VERSION, forkBuild=tag, sourceCommit=source,
                 buildTimeUtc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), files=files,
-                changelog=f"{tag}: тестовая служба Max. Запуск ChatGPT Realtime, экспериментальный GPT-Live "
-                          "по явному выбору, штатный экран подключения пульта на ТВ. Лаунчер и клавиатура без изменений.")
+                changelog=f"{tag}: тестовая служба Max. {CHANGES.get(tag, 'Обновление службы.')} Лаунчер и клавиатура без изменений.")
 
 
 if __name__ == "__main__":

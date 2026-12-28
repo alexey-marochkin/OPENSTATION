@@ -45,6 +45,16 @@ class MaxForkTest(unittest.TestCase):
         self.assertEqual(daemon["url"], f"https://github.com/alexey-marochkin/OPENSTATION/releases/download/{self.tag}/openstationd")
         self.assertEqual(daemon["sha256"], hashlib.sha256(self.binary.read_bytes()).hexdigest())
 
+    # Описание на ТВ должно относиться к текущему выпуску, а не к первому релизу форка.
+    def test_second_release(self):
+        first = self.generate()
+        self.tag = "v2.0.46-fork.2"
+        self.binary.write_bytes(self.binary.read_bytes().replace(b"-fork.1", b"-fork.2"))
+        second = self.generate()
+        self.assertIn("Дом с Алисой", second["changelog"])
+        self.assertIn("Ассистент", second["changelog"])
+        self.assertEqual([k for k in first["files"] if first["files"][k] != second["files"][k]], ["daemon"])
+
     # Подмена APK вместе с соответствующим хешем в базе не должна пройти.
     def test_changed_apk(self):
         (self.root / "OpenStationIME.apk").write_bytes(b"bad")
