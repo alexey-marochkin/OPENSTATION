@@ -5,29 +5,29 @@
   "channel": "max",
   "isBeta": true,
   "autonomous": true,
-  "version": "2.0.46",
-  "forkBuild": "v2.0.46-fork.4",
-  "sourceCommit": "9a4533306b992647e3cdc940f0a04a4400bc7883",
-  "buildTimeUtc": "2026-12-29T16:46:32Z",
+  "version": "2.0.49",
+  "forkBuild": "v2.0.49-fork.1",
+  "sourceCommit": "e8356f5afdcf46ded3532ba222dee42e51211439",
+  "buildTimeUtc": "2026-12-29T19:26:39Z",
   "files": {
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 32202982,
-      "sha256": "467a0e8d82772dcd719fd45eb71dd3d748353d880428588e34e01481b5fdc559",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationLauncher.apk"
+      "size": 43547010,
+      "sha256": "e322550960c69673fee80a4ce535243aa25e6b3a3f0137ec62272dd4ff771fbc",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 685999,
       "sha256": "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/OpenStationIME.apk"
     },
     "daemon": {
       "fileName": "openstationd",
-      "size": 19178200,
-      "sha256": "096b27a7dba3f1a0e43df9eb05251a1d79d419fb753adea5ab4f3a8f6b56cef7",
-      "url": "https://github.com/alexey-marochkin/OPENSTATION/releases/download/v2.0.46-fork.4/openstationd"
+      "size": 22902504,
+      "sha256": "9ddc7e974e3540acd7d4e073a6e8ac0a9e2f8008938b3322bb929a08f43d66fc",
+      "url": "https://github.com/alexey-marochkin/OPENSTATION/releases/download/v2.0.49-fork.1/openstationd"
     }
   },
-  "changelog": "v2.0.46-fork.4: тестовая служба Max. Поиск устройств в подключённых системах умного дома, память по темам (по выбору) и семейные профили. Перебивание по умолчанию — только по имени. Для распознавания голоса и естественного диалога нужна отдельная модель WeSpeaker CAM++. Детский режим: без поддержки фильтра 18+ в плеере голосовой запуск музыки для ребёнка блокируется. Лаунчер и клавиатура без изменений."
+  "changelog": "v2.0.49-fork.1: тестовая служба Max. При переходе с 2.0.46 обновляются служба и официальный лаунчер автора, клавиатура не меняется. Восстановление Wi-Fi Intel 7265 на Макс, новый мастер первого запуска на ТВ, раздельная громкость динамиков и HDMI. Сохранены семейные профили, память по темам и перебивание только по имени. Для распознавания голоса нужна отдельная модель WeSpeaker CAM++. Без поддержки фильтра 18+ в плеере голосовой запуск музыки для ребёнка блокируется."
 }
