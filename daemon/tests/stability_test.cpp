@@ -102,7 +102,7 @@ int main() {
     assert(json::Parser::parse(file.dump(2), copy));
     assert(restore(copy, target, digest));
     assert(target.assistant.openai_voice == "coral");
-    assert(target.assistant.voice_barge_in_mode == "commands");
+    assert(target.assistant.voice_barge_in_mode == "name");
     assert(target.assistant.voice_barge_in_sensitivity == "high");
     assert(!target.assistant.caller_voice_lock);
     assert(target.assistant.topic_memory_enabled);
@@ -132,7 +132,7 @@ int main() {
     target.led_screen.face_style = "cat";
     assert(restore(legacy,target,digest) && target.led_screen.face_style == "cat");
     assert(target.assistant.openai_voice == "ash");
-    assert(target.assistant.voice_barge_in_mode == "commands");
+    assert(target.assistant.voice_barge_in_mode == "name");
     assert(target.assistant.voice_barge_in_sensitivity == "low");
     assert(target.assistant.caller_voice_lock);
     assert(!target.assistant.topic_memory_enabled);
@@ -180,13 +180,16 @@ int main() {
         bad_topic["sha256"] = Value::make_str(digest(btb.data(), btb.size()));
         assert(!restore(bad_topic, name_target, digest));
     }
-    // Бэкап с режимом smart и выбранной чувствительностью восстанавливается точно.
-    source.assistant.voice_barge_in_mode = "smart";
+    // Устаревший режим smart восстанавливается безопасно, сохраняя значение чувствительности.
+    source.assistant.voice_barge_in_mode = "natural";
     source.assistant.voice_barge_in_sensitivity = "high";
     auto smart_backup = backup(source, "2.0.0", digest);
+    smart_backup["settings"]["assistant"]["voiceBargeInMode"] = Value::make_str("smart");
+    const auto smart_body = smart_backup["settings"].dump(-1);
+    smart_backup["sha256"] = Value::make_str(digest(smart_body.data(), smart_body.size()));
     DaemonConfig smart_target;
     assert(restore(smart_backup, smart_target, digest));
-    assert(smart_target.assistant.voice_barge_in_mode == "smart");
+    assert(smart_target.assistant.voice_barge_in_mode == "name");
     assert(smart_target.assistant.voice_barge_in_sensitivity == "high");
     // Старый бэкап без voiceBargeInSensitivity, callerVoiceLock и topicMemoryEnabled не ломает SHA/round-trip.
     auto no_sens = smart_backup;
@@ -199,7 +202,7 @@ int main() {
     smart_target.assistant.caller_voice_lock = false;
     smart_target.assistant.topic_memory_enabled = false;
     assert(restore(no_sens, smart_target, digest));
-    assert(smart_target.assistant.voice_barge_in_mode == "smart");
+    assert(smart_target.assistant.voice_barge_in_mode == "name");
     assert(smart_target.assistant.voice_barge_in_sensitivity == "low");
     assert(!smart_target.assistant.caller_voice_lock);
     assert(!smart_target.assistant.topic_memory_enabled);

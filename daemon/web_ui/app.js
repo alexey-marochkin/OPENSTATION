@@ -392,6 +392,9 @@
     if (patch.voiceBargeInMode !== undefined && saved?.voiceBargeInMode !== patch.voiceBargeInMode) {
       throw new Error("Станция не подтвердила режим перебивания");
     }
+    if (patch.childProfile !== undefined && (!patch.listener || saved?.listener !== patch.listener || saved.childProfile !== patch.childProfile)) {
+      throw new Error("Станция не подтвердила настройку детского профиля");
+    }
     for (const field of ["callerVoiceLock", "topicMemoryEnabled"]) {
       if (patch[field] !== undefined && saved?.[field] !== patch[field]) {
         throw new Error("Станция не подтвердила настройку диалога");
@@ -1541,7 +1544,6 @@
       if ($("astMaxSess")) ast.maxSessionSec = parseInt($("astMaxSess").value, 10) || 120;
       if ($("astEchoGuard")) ast.echoGuard = $("astEchoGuard").checked;
       if ($("astVoiceBargeIn")) ast.voiceBargeInMode = $("astVoiceBargeIn").value;
-      if ($("astVoiceBargeInSens")) ast.voiceBargeInSensitivity = $("astVoiceBargeInSens").value;
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
       if ($("astSpeakerRecognition")) ast.speakerRecognition = $("astSpeakerRecognition").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
@@ -2439,7 +2441,7 @@
     const live = isOpenAi && $("astModel").value.trim() === "gpt-live-1.2";
     const hint = $("astModelHint");
     const text = live
-      ? "Экспериментальный режим: только микрофон станции, без истории и инструментов. Чтобы говорить во время ответа, выберите «Голосовое перебивание агента» → «Умное» или «Полное». Нужен микрофон с VQE. Проверка связи тоже открывает платную сессию."
+      ? "Экспериментальный режим: только микрофон станции, без истории и инструментов. Для «Естественного диалога» нужны VQE, локальная модель и подтверждённый голос позвавшего. Проверка связи тоже открывает платную сессию."
       : isOpenAi ? "Выберите поддерживаемую модель из списка или введите её название вручную."
                  : "В списке только модели с бесплатным тарифом. Поиск работает через RSS без Google Search.";
     if (hint && hint.textContent !== text) hint.textContent = text;
@@ -2935,8 +2937,7 @@
     }
 
     applyAliceBanner(ast.state || "idle", ast, cfg.assistant);
-    syncVoiceBargeIn(cfg.assistant, ast.smartBargeIn);
-    syncDialogOptions(cfg.assistant, ast.callerVoice, ast.topicMemory);
+    syncVoiceBargeIn(cfg.assistant, ast.voiceProfiles, ast.callerVoice);
     if (!holidaySaving) renderHoliday(d.newYear, d.newYearMode ?? hw.newYearMode);
     const companion = $("tvCompanion");
     const companionMode = cfg.ledScreen?.tvCompanion || "always";
@@ -3007,6 +3008,8 @@
       if (last) info.push("Последний запрос — " + last);
       $("astRouteStatus").textContent = info.join(" · ");
     }
+    syncDialogOptions(cfg.assistant, ast.callerVoice, ast.topicMemory);
+    syncVoiceProfileControls(cfg.assistant, ast.voiceProfiles);
     applyMusicState(d.music || {});
     if (typeof handleRadioRevision === "function") handleRadioRevision(d.radioRevision);
     renderTimers(d);
@@ -4020,21 +4023,31 @@
     });
   }
 
-  const dialogOptions = {astCallerVoiceLock: "callerVoiceLock", astTopicMemoryEnabled: "topicMemoryEnabled"};
+  const dialogOptions = {astCallerVoiceLock: "callerVoiceLock", astTopicMemoryEnabled: "topicMemoryEnabled", astChildProfile: "childProfile"};
+  let childProfileOwner;
   for (const [id, field] of Object.entries(dialogOptions)) {
     const toggle = $(id), retry = $(id + "Retry"), error = $(id + "Error");
     // Меняем только выбранный флаг: сохранение других полей не должно включить память после ошибки.
     toggle.onchange = retry.onclick = async () => {
       if (toggle.disabled) return;
+      const patch = {[field]: toggle.checked};
+      if (field === "childProfile") {
+        if (switchingListener || !childProfileOwner || childProfileOwner !== $("listenerPick").value) {
+          if (retry.hidden) toggle.checked = !toggle.checked;
+          return showToast("Дождитесь обновления профиля", true);
+        }
+        patch.listener = childProfileOwner;
+      }
       const focused = document.activeElement === toggle || document.activeElement === retry;
       toggle.disabled = true;
       retry.hidden = true;
       error.textContent = "";
       try {
-        const saved = await pushPartialConfig({assistant: {[field]: toggle.checked}});
+        const saved = await pushPartialConfig({assistant: patch});
         if (!saved) {
           error.textContent = "Настройка не сохранена.";
           retry.hidden = false;
+          if (field === "childProfile") refreshStatus().catch(() => showToast("Не удалось обновить профиль", true));
         }
       } finally {
         toggle.disabled = false;
@@ -4048,6 +4061,12 @@
     if (cfg) {
       for (const [id, field] of Object.entries(dialogOptions)) {
         const toggle = $(id);
+        // Не переносим неотправленную отметку или кнопку повтора в другой профиль.
+        if (field === "childProfile" && !toggle.disabled && childProfileOwner !== (cfg.listener || "Общий")) {
+          childProfileOwner = cfg.listener || "Общий";
+          $(id + "Error").textContent = "";
+          $(id + "Retry").hidden = true;
+        }
         if (!toggle.disabled && $(id + "Retry").hidden) {
           toggle.checked = typeof cfg[field] === "boolean" ? cfg[field] : toggle.defaultChecked;
         }
@@ -4057,6 +4076,7 @@
       const status = $("astCallerVoiceStatus");
       let text = !voice.enabled ? "Сравнение выключено" : voice.locked
         ? "Голос закреплён до конца диалога" : "Сравнение включено · Голос пока не закреплён";
+      if (voice.enabled && voiceProfiles?.modelReady === false) text = "Работает акустический фильтр фоновой речи без распознавания профиля";
       if (Number.isSafeInteger(voice.rejected)) text += ` · Отклонено: ${voice.rejected}`;
       if (status.textContent !== text) status.textContent = text;
     }
@@ -4073,63 +4093,40 @@
     }
   }
 
-  // Статус детектора приходит и без конфигурации, в том числе во время редактирования.
-  function syncVoiceBargeIn(cfgAst, smartDiag) {
-    if (cfgAst && canSyncAssistantChoice()) {
-      const mode = $("astVoiceBargeIn");
-      const sens = $("astVoiceBargeInSens");
-      if (mode && document.activeElement !== mode && document.activeElement !== sens) {
-        mode.value = ["name", "smart", "full", "commands", "off"].includes(cfgAst.voiceBargeInMode)
-          ? cfgAst.voiceBargeInMode : (cfgAst.voiceBargeIn === false ? "off" : "name");
-      }
-      if (sens && document.activeElement !== sens) {
-        sens.value = ["low", "medium", "high"].includes(cfgAst.voiceBargeInSensitivity)
-          ? cfgAst.voiceBargeInSensitivity : "medium";
-      }
+  // Старые режимы не дают разрешения на свободное перебивание. Явное отключение сохраняем.
+  function syncVoiceBargeIn(cfg, profiles, caller) {
+    if (profiles !== undefined) voiceProfiles = profiles;
+    callerVoiceEnabled = cfg?.callerVoiceLock ?? caller?.enabled ?? callerVoiceEnabled;
+    const mode = $("astVoiceBargeIn");
+    if (cfg && document.activeElement !== mode && canSyncAssistantChoice()) {
+      const selected = cfg.voiceBargeInMode ?? (cfg.voiceBargeIn === false ? "off" : "name");
+      mode.value = ["natural", "off"].includes(selected) ? selected : "name";
     }
-    updateVoiceBargeInHint(smartDiag, cfgAst ? cfgAst.enabled !== false : undefined);
+    updateVoiceBargeInHint();
   }
 
-  let lastSmartBargeDiag;
-  let lastAssistantEnabled = true;
-  // При локальном переключении используем последнюю полученную диагностику.
-  function updateVoiceBargeInHint(smartDiag, assistantEnabled) {
-    if (smartDiag !== undefined) lastSmartBargeDiag = smartDiag;
-    if (assistantEnabled !== undefined) lastAssistantEnabled = assistantEnabled;
-    const mode = $("astVoiceBargeIn")?.value;
-    const hints = {
-      name: "Чтобы прервать ответ, назовите имя ассистента. Шум, разговоры рядом и отдельное «стоп» не прерывают ответ. Чтобы перебивать командами или речью, выберите другой режим.",
-      smart: "Прерывание только при подтверждении человеческой речи (Silero VAD) с сохранением начала фразы. Бытовые шумы игнорируются; команды «стоп», «замолчи», «хватит» работают сразу.",
-      full: "Прерывание при обнаружении речи. Риск остановки из-за эха. Команды: «стоп», «замолчи», «хватит».",
-      commands: "Чтобы прервать ответ, назовите имя ассистента или скажите одну из команд: «стоп», «замолчи», «хватит».",
-      off: "Голосовые прерывания отключены, включая команды остановки и обращение по имени во время ответа."
-    };
-    let text = hints[mode] || hints.name;
-    if (mode === "smart" && lastAssistantEnabled && lastSmartBargeDiag?.vadReady === false) {
-      text += " Сейчас детектор речи недоступен — активны только команды остановки.";
+  let voiceProfiles;
+  let callerVoiceEnabled = true;
+  // Фактический режим зависит от подтверждения голоса, а не только от выбранной настройки.
+  function updateVoiceBargeInHint() {
+    const mode = $("astVoiceBargeIn").value;
+    let text = "Чтобы прервать ответ, назовите имя ассистента. Шум, разговоры рядом и отдельное «стоп» не прерывают ответ.";
+    if (mode === "off") text = "Во время ответа голосовые прерывания отключены, даже по имени.";
+    if (mode === "natural") {
+      text = "Без повторного обращения по имени станция прервёт ответ, только если распознает речь и подтвердит голос позвавшего.";
+      if (!callerVoiceEnabled || !voiceProfiles?.modelReady || !voiceProfiles.naturalReady) {
+        text += " Сейчас действует «Только по имени».";
+        if (!callerVoiceEnabled) text += " Включите «Отвечать только позвавшему».";
+        if (!voiceProfiles?.modelReady) text += " Для распознавания нужна локальная модель WeSpeaker CAM++.";
+      }
     }
     const hint = $("astVoiceBargeInHint");
-    if (hint && hint.textContent !== text) hint.textContent = text;
-    const row = $("astVoiceBargeInSensRow");
-    if (row) row.hidden = mode !== "smart";
-    const sensHint = $("astVoiceBargeInSensHint");
-    if (mode === "smart" && sensHint) {
-      const descriptions = {
-        low: "Строгий фильтр для шумной комнаты: минимум ложных остановок, требует чуть более разборчивого начала фразы.",
-        medium: "Сбалансированная защита от бытовых шумов и отзывчивость на обычную речь.",
-        high: "Быстрый отклик на короткие и тихие реплики с отсевом не-речевых шумов."
-      };
-      const description = descriptions[$("astVoiceBargeInSens")?.value] || descriptions.medium;
-      const sensText = description + " Речь из ТВ может распознаваться как голос.";
-      if (sensHint.textContent !== sensText) sensHint.textContent = sensText;
-    }
+    if (hint.textContent !== text) hint.textContent = text;
   }
-  for (const id of ["astVoiceBargeIn", "astVoiceBargeInSens"]) {
-    $(id)?.addEventListener("change", () => {
-      updateVoiceBargeInHint();
-      scheduleConfigPush("assistant");
-    });
-  }
+  $("astVoiceBargeIn").addEventListener("change", () => {
+    updateVoiceBargeInHint();
+    scheduleConfigPush("assistant");
+  });
   updateVoiceBargeInHint();
 
   function describeDelivery() {
@@ -4382,6 +4379,191 @@
   }
   $("listenerPick").onchange = e => changeListener("select",e.target.value);
   $("listenerAdd").onclick = () => changeListener("create",prompt("Имя нового профиля")?.trim());
+
+  const voiceDialog = $("voiceProfileDialog"), voiceConsent = $("voiceConsent");
+  const voiceSubmit = $("voiceProfileSubmit"), voiceCancel = $("voiceProfileCancel");
+  let voiceEdit = null;
+
+  // Три принятых образца — уже завершённая регистрация, а не четвёртый шаг.
+  function voiceStep() {
+    return [1, 2].includes(voiceProfiles?.samples) ? voiceProfiles.samples : 0;
+  }
+
+  // Распознанный собеседник относится только к текущей сессии и не меняет выбор для редактирования.
+  function syncVoiceProfileControls(cfg, info) {
+    const current = $("listenerPick").value;
+    const childStatus = $("astChildProfileStatus");
+    const restriction = info?.childRestricted ? "В этом диалоге действует ограничение музыки 18+ и Explicit." : "";
+    if (childStatus.textContent !== restriction) childStatus.textContent = restriction;
+    const named = current && current !== "Общий" && (!cfg?.listener || cfg.listener === current);
+    const bound = named && voiceProfiles?.registered?.includes(current);
+    const recording = voiceProfiles?.recording, step = voiceStep();
+    const enroll = $("voiceEnroll"), unlink = $("voiceUnlink");
+    const parts = [];
+    if (!voiceProfiles) parts.push("Ожидание данных станции…");
+    else if (!named) parts.push("Чтобы привязать голос, создайте или выберите личный профиль.");
+    else {
+      parts.push(bound ? "Голос привязан." : "Голос не привязан.");
+      if (recording) parts.push("Идёт запись на станции.");
+      else if (step) parts.push(`Принято образцов: ${step} из 3.`);
+    }
+    if (!callerVoiceEnabled) parts.push("Для распознавания включите «Отвечать только позвавшему».");
+    if (info?.recognized && callerVoiceEnabled && info.modelReady) parts.push(`В этом диалоге распознан профиль «${info.recognized}».`);
+    const status = $("voiceProfileStatus"), text = parts.join(" ");
+    if (status.textContent !== text) status.textContent = text;
+    $("voiceModelHint").hidden = voiceProfiles?.modelReady !== false;
+    enroll.disabled = !named || (!voiceProfiles?.modelReady && !recording && !step);
+    enroll.textContent = recording ? "Управление записью" : step ? "Продолжить запись" : bound ? "Записать заново" : "Привязать голос";
+    if (!bound && document.activeElement === unlink) {
+      (enroll.disabled ? $("listenerPick") : enroll).focus({preventScroll: true});
+    }
+    unlink.hidden = !bound;
+    unlink.disabled = !!(recording || step);
+    if (!voiceEdit) return;
+    if (!named || voiceEdit.current !== current) {
+      closeVoiceProfile();
+      showToast("Профиль изменился. Проверьте выбор перед повторной записью или удалением.", true);
+    } else if (info && !voiceEdit.request) {
+      if (voiceEdit.step !== step) {
+        voiceConsent.checked = false;
+        setVoiceStep(step);
+      }
+      renderVoiceAction();
+    }
+  }
+
+  // У каждого принятого образца своя минута ожидания. Окончательный срок проверяет станция.
+  function setVoiceStep(step) {
+    const draft = voiceEdit;
+    clearTimeout(draft.timer);
+    draft.step = step;
+    draft.expires = step ? Date.now() + 60000 : 0;
+    if (step) draft.timer = setTimeout(() => {
+      if (voiceEdit === draft && !draft.request && !voiceProfiles?.recording) expireVoiceStep();
+    }, 60000);
+  }
+
+  // По истечении времени не начинаем новую запись и не отменяем чужой сеанс автоматически.
+  function expireVoiceStep() {
+    closeVoiceProfile();
+    showToast("Прошло 60 секунд. Проверьте состояние записи и начните заново.", true);
+    refreshStatus().catch(() => showToast("Не удалось обновить состояние записи", true));
+  }
+
+  // В каждом шаге нужен отдельный осознанный запуск микрофона станции.
+  function renderVoiceAction() {
+    const {remove, step, request} = voiceEdit;
+    const recording = !remove && (request === "sample" || voiceProfiles?.recording);
+    const cancelable = !remove && (recording || step > 0);
+    voiceCancel.disabled = !!request && request !== "sample";
+    voiceCancel.textContent = request === "cancel" ? "Отменяем…" : cancelable ? "Отменить запись" : "Отмена";
+    voiceConsent.disabled = !!(request || recording);
+    voiceSubmit.disabled = !!request || (remove ? !!(voiceProfiles?.recording || voiceStep())
+      : !voiceConsent.checked || !voiceProfiles?.modelReady || !!recording);
+    if (remove) {
+      voiceSubmit.textContent = request ? "Удаляем…" : "Удалить привязку";
+      return;
+    }
+    const phrases = ["Сегодня за окном тепло и солнечно", "Утром я люблю пить чай с лимоном", "В выходные мы пойдём гулять в парк"];
+    const progress = $("voiceSampleProgress");
+    let label = `Образец ${step + 1} из 3`;
+    if (request === "sample") label += " · Говорите сейчас, запись длится 4 секунды";
+    else if (recording) label += " · Микрофон станции занят записью";
+    if (progress.textContent !== label) progress.textContent = label;
+    $("voiceSamplePhrase").textContent = `Назовите имя ассистента и скажите: «${phrases[step]}».`;
+    voiceSubmit.textContent = recording ? "Идёт запись…" : `Записать образец ${step + 1}`;
+  }
+
+  // Выбор профиля и согласие действуют только в этом окне, в том числе при повторной записи.
+  function openVoiceProfile(remove) {
+    const current = $("listenerPick").value;
+    if (voiceEdit || switchingListener || !current || current === "Общий") return;
+    const bound = voiceProfiles?.registered?.includes(current);
+    if (remove && !bound) return;
+    voiceEdit = {current, remove};
+    setVoiceStep(voiceStep());
+    voiceConsent.checked = false;
+    $("voiceProfileHeading").textContent = remove ? `Удалить привязку к профилю «${current}»?` : `Голос для профиля «${current}»`;
+    $("voiceProfileDescription").textContent = remove ? "Будет удалён только вектор голоса. Профиль, заметки и память по темам останутся."
+      : bound ? "Прежняя привязка сохранится, пока станция не примет все три новых образца." : "Говорите обычным голосом рядом со станцией.";
+    $("voiceProfileError").textContent = "";
+    $("voiceSampleFields").hidden = remove;
+    voiceSubmit.className = remove ? "btn btn-danger" : "btn btn-accent";
+    renderVoiceAction();
+    voiceCancel.autofocus = remove || voiceConsent.disabled;
+    voiceConsent.autofocus = !voiceCancel.autofocus;
+    voiceDialog.showModal();
+  }
+
+  // Поздний ответ на отменённую запись больше не относится к открытому окну.
+  function closeVoiceProfile() {
+    clearTimeout(voiceEdit.timer);
+    voiceEdit = null;
+    voiceConsent.checked = false;
+    voiceDialog.close();
+    if (document.activeElement === document.body) $("listenerPick").focus({preventScroll: true});
+  }
+
+  // В запросе нет аудио. Сервер сверяет имя и шаг; при конфликте нужна свежая телеметрия.
+  async function sendVoiceAction(action) {
+    const draft = voiceEdit;
+    if (!draft || (draft.request && !(action === "cancel" && draft.request === "sample"))) return;
+    if (action !== "cancel" && voiceSubmit.disabled) return;
+    if (action === "sample" && !voiceConsent.checked) return;
+    if (action === "sample" && draft.expires && Date.now() >= draft.expires) return expireVoiceStep();
+    const body = {action, current: draft.current};
+    if (action === "sample") Object.assign(body, {consent: true, step: draft.step});
+    draft.request = action;
+    $("voiceProfileError").textContent = "";
+    renderVoiceAction();
+    if (!voiceCancel.disabled) voiceCancel.focus({preventScroll: true});
+    try {
+      const result = await api("/api/assistant/voice-profile", "POST", body);
+      if (draft !== voiceEdit || draft.request !== action) return;
+      if (result.ok !== true || (action === "sample" && (result.samples !== draft.step + 1 ||
+          (result.samples === 3 && result.registered !== true)))) throw new Error("Станция не подтвердила действие.");
+      if (action === "sample" && result.samples < 3) {
+        voiceProfiles = {...voiceProfiles, samples: result.samples, recording: false};
+        setVoiceStep(result.samples);
+        return;
+      }
+      closeVoiceProfile();
+      showToast({sample: "Голос привязан к профилю", cancel: "Запись отменена", delete: "Голосовая привязка удалена"}[action]);
+      refreshStatus().catch(() => showToast("Не удалось обновить состояние голосовой привязки", true));
+    } catch (error) {
+      if (error.status === 409 || action === "cancel") {
+        if (voiceEdit === draft && draft.request === action) {
+          closeVoiceProfile();
+          showToast(error.message, true);
+        }
+        await refreshStatus().catch(() => showToast("Проверьте активный профиль после обновления страницы", true));
+      } else if (voiceEdit === draft && draft.request === action) {
+        $("voiceProfileError").textContent = error.message;
+      }
+    } finally {
+      if (voiceEdit === draft && draft.request === action) {
+        draft.request = null;
+        renderVoiceAction();
+        if (!voiceSubmit.disabled && !draft.remove) voiceSubmit.focus({preventScroll: true});
+      }
+    }
+  }
+
+  // Отмена во время записи уходит параллельно; закрытие до первого образца ничего не отправляет.
+  function cancelVoiceProfile() {
+    if (!voiceEdit || voiceCancel.disabled) return;
+    if (!voiceEdit.remove && (voiceEdit.request === "sample" || voiceEdit.step || voiceProfiles?.recording)) {
+      return sendVoiceAction("cancel");
+    }
+    closeVoiceProfile();
+  }
+  $("voiceEnroll").onclick = () => openVoiceProfile(false);
+  $("voiceUnlink").onclick = () => openVoiceProfile(true);
+  voiceConsent.onchange = renderVoiceAction;
+  voiceSubmit.onclick = () => sendVoiceAction(voiceEdit?.remove ? "delete" : "sample");
+  voiceCancel.onclick = cancelVoiceProfile;
+  voiceDialog.oncancel = event => { event.preventDefault(); cancelVoiceProfile(); };
+
   $("clearMemoryNotes").onclick = () => {
     if (!currentMemoryNotes.length || !confirm("Удалить все заметки текущего профиля?")) return;
     currentMemoryNotes = [];

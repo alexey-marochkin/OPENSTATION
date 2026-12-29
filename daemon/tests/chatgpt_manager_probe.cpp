@@ -2,6 +2,8 @@
 #include "assistant/assistant_manager.hpp"
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <thread>
 using namespace openstation;
 using namespace std::chrono_literals;
@@ -12,6 +14,7 @@ std::atomic<uint64_t> login_generation{1};
 std::atomic<int> chimes, warm_mints, cold_mints, packets, commits, connections, updates, closes, tools;
 std::atomic<int> creates, with_summary;
 std::atomic<bool> expect_silence, playing;
+std::string expected_note;
 std::string prefix;
 const std::string created = R"({"type":"session.created"})";
 const std::string updated = R"({"type":"session.updated"})";
@@ -55,6 +58,10 @@ bool TlsWsClient::send_text(const std::string& raw) {
         if (type == "session.update") {
             // Сводки не должны становиться постоянным системным контекстом.
             assert(raw.find("Имеретинск") == std::string::npos);
+            if (!expected_note.empty()) {
+                assert(raw.find(expected_note)!=std::string::npos);
+                assert(raw.find("NOT_FOR_VOICE_SESSION")==std::string::npos);
+            }
             rx_buf_.push_back('u');
         } else if (type == "response.create") {
             if (raw.find("Имеретинск") != std::string::npos) ++with_summary;
@@ -187,7 +194,7 @@ static void run(Scenario which) {
     assert(!prefix.empty() && prefix == first);
 }
 // Имитируем обычную сессию подписки без резерва. Тот же транспорт работает для текста и голоса.
-static void start_dialog(AssistantManager& manager, Scenario which) {
+static void start_dialog(AssistantManager& manager, Scenario which, const VoiceKeys& keys = {}) {
     scenario = which;
     playing = expect_silence = false;
     connections = closes = packets = commits = creates = with_summary = 0;
@@ -202,6 +209,20 @@ static void start_dialog(AssistantManager& manager, Scenario which) {
     cfg.vad_silence_ms = 400;
     cfg.follow_up_sec = 2;
     AssistantCallbacks cb;
+    if (!keys.empty()) {
+        cfg.listener = "Панель";
+        cfg.memory_notes = {"NOT_FOR_VOICE_SESSION"};
+        cfg.voice_barge_in_mode = "natural";
+        cb.speaker_model_path = std::getenv("OS_TEST_SPEAKER_MODEL");
+        cb.speaker_lib_dir = std::getenv("OS_TEST_SPEAKER_LIBS");
+        cb.voice_keys = [keys]{return keys;};
+        cb.resolve_listener = [](const std::string& listener, AssistantConfig& target) {
+            target.listener = listener;
+            target.child_profile = listener == "Детский";
+            target.memory_notes = {target.child_profile ? "CHILD_NOTE_ONLY" : "COMMON_NOTE_ONLY"};
+            return true;
+        };
+    }
     cb.is_chatgpt_oauth_logged_in = []{ return true; };
     cb.chatgpt_login_generation = []{ return login_generation.load(); };
     cb.mint_chatgpt_realtime_key = [](const auto& c, auto& key, auto& model, auto&, auto&, const auto*, bool warm) {
@@ -298,9 +319,70 @@ static void test_caller(bool interrupt_by_name) {
     assert(!manager.get_status_json().get("callerVoice")->get("locked")->as_bool());
 }
 
+// На настоящих весах проверяем, что выбор по имени происходит до session.update,
+// а нераспознанный собеседник не получает заметки профиля, выбранного в панели.
+static void test_family(const char* path) {
+    const auto* libs = std::getenv("OS_TEST_SPEAKER_LIBS");
+    const auto* base = std::getenv("OS_TEST_SPEAKER_PCM");
+    assert(libs && base);
+    SpeakerModel model;
+    assert(model.load(path, libs));
+    auto read_pcm = [&](const std::string& name) {
+        std::ifstream input(std::string(base)+"/"+name+".pcm",std::ios::binary);
+        VoicePcm pcm(64000);
+        assert(input);
+        input.read(reinterpret_cast<char*>(pcm.data()),pcm.size()*2);
+        pcm.resize(input.gcount()/2);
+        return pcm;
+    };
+    const auto key = model.extract(read_pcm("0-0"),1200);
+    assert(!key.empty());
+    for (bool known : {true,false}) {
+        AssistantManager manager;
+        start_dialog(manager, Caller, {{"Детский",key}});
+        assert(manager.voice_model_ready());
+        expected_note = known ? "CHILD_NOTE_ONLY" : "COMMON_NOTE_ONLY";
+        auto pcm = read_pcm(known ? "0-3" : "1-3");
+        while (!pcm.empty() && std::abs(pcm.back()) < 50) pcm.pop_back();
+        assert(!pcm.empty());
+        manager.feed_audio_16k(pcm.data(),pcm.size(),1000,20,true,1000,20,true);
+        assert(manager.trigger_native_wake_session());
+        until([&]{return packets>0;});
+        assert(manager.dialog_listener() == (known ? "Детский" : "Общий"));
+        assert(manager.child_restricted() == known);
+        const auto status = manager.get_status_json();
+        assert(status.get("voiceProfiles")->get("recognized")->as_str() == (known ? "Детский" : ""));
+        if (known && std::getenv("OPENSTATION_SILERO_VAD_MODEL")) {
+            assert(status.get("voiceProfiles")->get("naturalReady")->as_bool());
+            until([&]{return playing && manager.state()==AssistantState::Speaking;});
+            // Даем настоящему фоновому исполнителю время проверять фрагменты между кадрами.
+            auto speak = [&](const std::string& phrase) {
+                auto input = read_pcm(phrase);
+                input.resize(input.size()+16000,0);
+                for (size_t i=0; playing && i+320<=input.size(); i+=320) {
+                    float energy=0;
+                    for (size_t j=i;j<i+320;++j) energy+=float(input[j])*input[j];
+                    const float rms=std::sqrt(energy/320);
+                    manager.feed_audio_16k(input.data()+i,320,rms,20,true,rms,20,true);
+                    std::this_thread::sleep_for(10ms);
+                }
+            };
+            speak("1-6");
+            assert(playing && manager.get_status_json().get("callerVoice")->get("rejected")->as_int()>0);
+            speak("0-4");
+            assert(!playing && connections == 1);
+            assert(manager.get_status_json().get("smartBargeIn")->get("triggered")->as_int()==1);
+        }
+        manager.stop();
+        assert(!manager.child_restricted() && manager.dialog_listener().empty());
+        expected_note.clear();
+    }
+}
+
 int main() {
     for (auto which : {Cold, Warm, DropBeforeAck, DropAfterPcm, DropAfterAck, WriteFail, AccountChanged, StaleTool}) run(which);
     test_topics();
     test_caller(false);
     test_caller(true);
+    if (const auto* path = std::getenv("OS_TEST_SPEAKER_MODEL")) test_family(path);
 }

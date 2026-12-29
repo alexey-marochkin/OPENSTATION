@@ -42,9 +42,8 @@ inline bool settings_changed(const AssistantConfig& a, const AssistantConfig& b)
 
 // Вместо запрещённого ввода отправляем тишину той же длины. MUTE останавливает всю сессию.
 inline bool allow_input(const AssistantConfig& cfg, bool playback, bool vqe_input, bool echo_detected,
-                        bool smart_speech_latched = false) {
-    return !playback || (vqe_input && !(cfg.echo_guard && echo_detected) &&
-        (cfg.full_voice_barge_in() || (cfg.smart_voice_barge_in() && smart_speech_latched)));
+                        bool verified_speech = false) {
+    return !playback || (vqe_input && !echo_detected && cfg.speech_voice_barge_in() && verified_speech);
 }
 
 struct Audio {

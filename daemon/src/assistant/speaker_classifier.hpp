@@ -25,6 +25,12 @@ struct SpeakerProfileSnapshot {
     int64_t updated_ms = 0;
 };
 
+// Высота тона даёт только вероятностный признак. Используем его для дополнительного
+// ограничения, но никогда для снятия уже установленного детского режима.
+inline bool likely_child(const SpeakerProfileSnapshot& voice) {
+    return voice.category == SpeakerCategory::Child && voice.voiced_frames >= 12 && voice.confidence >= 0.65f;
+}
+
 inline const char* speaker_category_key(SpeakerCategory c) {
     switch (c) {
         case SpeakerCategory::Male:   return "male";

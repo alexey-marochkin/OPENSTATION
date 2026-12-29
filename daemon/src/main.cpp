@@ -8,6 +8,7 @@
 #include "assistant/home_device_routes.hpp"
 #include "assistant/music_reply_policy.hpp"
 #include "assistant/music_router.hpp"
+#include "assistant/child_music.hpp"
 #include "assistant/agent_action.hpp"
 #include "assistant/voice_intent.hpp"
 #include "assistant/assistant_manager.hpp"
@@ -4633,6 +4634,16 @@ int main(int argc, char** argv) {
 
     std::atomic<int64_t> speech_ready_until{0};
     AssistantCallbacks acb;
+    acb.speaker_model_path = std::string(dev_prof.data_dir) + "/models/wespeaker_en_voxceleb_CAM++.onnx";
+    acb.speaker_lib_dir = std::string(dev_prof.data_dir) + "/lib";
+    acb.voice_keys = [&] {
+        std::lock_guard<std::mutex> lock(cfg_mu);
+        return cfg.voice_keys;
+    };
+    acb.resolve_listener = [&](const std::string& listener, AssistantConfig& target) {
+        std::lock_guard<std::mutex> lock(cfg_mu);
+        return cfg.apply_listener(listener, target);
+    };
 
     acb.stop_remote_capture = [&]() {
         if (is_midi) return;
@@ -5922,10 +5933,17 @@ int main(int argc, char** argv) {
         ui["voice"] = json::Value::make_bool(true);
         send_udp_json(8086, ui.dump(-1));
     };
+    std::function<json::Value(json::Value, int, const std::atomic<bool>*)> call_ym_rpc;
+    auto safe_music = [&](const json::Value& args, const std::string& operation, const std::atomic<bool>* abort) {
+        return child_music::play(args, operation, music_router.selected(), [&](json::Value request) {
+            return call_ym_rpc(std::move(request), 15000, abort);
+        });
+    };
     acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
         agent_action::Event step(display_action, {"remote_control","MEDIA","Кнопка плеера"});
         auto command = json::Value::make_obj();
         command["action"] = json::Value::make_str(action);
+        if (assistant.child_restricted() && child_music::starts_music(action)) return safe_music(command,action,abort);
         step.start(command);
         auto result=music_router.short_command(action,dialogue_context,abort);
         const bool router_ok = music::field(result, "handled").as_bool() &&
@@ -5990,9 +6008,16 @@ int main(int argc, char** argv) {
         audio.play_quick_command_chime();
         auto feedback = [&](bool ok) {
             LOGI("Assistant", "Quick command feedback: command=%d result=%s",
-                 static_cast<int>(command), ok ? "success" : "error");
+                  static_cast<int>(command), ok ? "success" : "error");
             if (!ok) audio.play_error_chime();
         };
+        const bool protected_music = assistant.child_restricted() || assistant.child_quick_command();
+        if (protected_music && (command == QuickCommand::RadioPlay || command == QuickCommand::RadioNext ||
+            command == QuickCommand::RadioPrev || command == QuickCommand::YouTube ||
+            command == QuickCommand::VideoNext || command == QuickCommand::VideoPrevious)) {
+            feedback(false);
+            return;
+        }
         if (command == QuickCommand::Home) {
             if (is_midi) {
                 feedback(false);
@@ -6116,6 +6141,10 @@ int main(int argc, char** argv) {
             auto args=json::Value::make_obj();
             args["action"]=json::Value::make_str(command==QuickCommand::Seek?"seek":media_key);
             if(command==QuickCommand::Seek){args["mode"]=json::Value::make_str("relative");args["seconds"]=json::Value::make_int(action.seconds);}
+            if (protected_music && media_key && child_music::starts_music(media_key)) {
+                feedback(music::success(safe_music(args, media_key, &g_stop)));
+                return;
+            }
             auto result=music_router.execute(args,&g_stop);
             if(music::success(result)){
                 if (music::str(result, "service") == "spotify") {
@@ -6201,6 +6230,7 @@ int main(int argc, char** argv) {
                 return hhmm;
             }
             case Kind::Library: {
+                if (assistant.child_restricted()) return "В локальной библиотеке нет проверки возрастной маркировки";
                 json::Value msg=json::Value::make_obj();
                 msg["cmd"]=json::Value::make_str("local_library");
                 if (steady_ms_now() >= speech_ready_until.load()) return "Нужен лаунчер версии 1.7.0 или новее";
@@ -6214,11 +6244,13 @@ int main(int argc, char** argv) {
                 DaemonConfig next;
                 {
                     std::scoped_lock lk(cfg_mu,save_mu);
-                    const auto& notes=cfg.assistant.memory_notes;
+                    next=cfg;
+                    auto* selected = next.notes_for(assistant.dialog_listener());
+                    if (!selected) return "Профиль изменился";
+                    auto& notes = *selected;
                     if (std::find(notes.begin(),notes.end(),intent.text)!=notes.end()) return "Уже запомнила";
                     if (notes.size()>=200) return "В профиле уже 200 заметок. Удалите ненужные или сожмите память.";
-                    next=cfg;
-                    next.assistant.memory_notes.push_back(intent.text);
+                    notes.push_back(intent.text);
                     next.sanitize_and_validate();
                     if (!next.save()) return "Не удалось записать заметку";
                     cfg=next;
@@ -6280,6 +6312,8 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(cfg_mu);
             c = cfg;
         }
+        const auto dialog_listener = assistant.dialog_listener();
+        if (!dialog_listener.empty()) c.apply_listener(dialog_listener, c.assistant);
         MusicPlaybackState ms;
         {
             std::lock_guard<std::mutex> lk(music_mu);
@@ -6515,7 +6549,7 @@ int main(int argc, char** argv) {
     }
     assistant.set_gemini_key_pool(gemini_key_pool);
     std::unique_ptr<openstation::AgentOrchestrator> agent_orchestrator;
-    auto call_ym_rpc = [&](json::Value req_obj, int timeout_ms, const std::atomic<bool>* abort_flag) -> json::Value {
+    call_ym_rpc = [&](json::Value req_obj, int timeout_ms, const std::atomic<bool>* abort_flag) -> json::Value {
         using json::Value;
         Value err = Value::make_obj();
         err["ok"] = Value::make_bool(false);
@@ -6592,6 +6626,8 @@ int main(int argc, char** argv) {
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
             ac.assistant = cfg.assistant;
+            const auto listener = assistant.dialog_listener();
+            if (!listener.empty()) cfg.apply_listener(listener, ac.assistant);
         }
         const auto st = assistant.get_status_json();
         if (st.get("proxyActive") && st.get("proxyActive")->as_bool()) {
@@ -6611,6 +6647,22 @@ int main(int argc, char** argv) {
         const std::atomic<bool>* abort = abort_req ? abort_req : &g_stop;
         using json::Value;
         Value res = Value::make_obj();
+
+        // Решение принимает станция, а не модель. Запрещаем обход через запуск в фоне,
+        // сторонний плеер или отложенное музыкальное действие без контекста собеседника.
+        const bool child = assistant.child_restricted();
+        if (child) {
+            const auto operation = music::str(args,"action");
+            if ((name == "music_control" || name == "remote_control" || name == "media_control") &&
+                child_music::starts_music(operation)) return safe_music(args, operation, abort);
+            if (name == "ym_play_exact" && child_music::marked(args)) return child_music::denied(true);
+            if ((name == "run_agent" && music::field(args,"background").as_bool()) ||
+                (name == "set_alarm" && !music::str(args,"music_query").empty()) ||
+                (name == "manage_timer" && !music::str(args,"plugin_action").empty()) ||
+                (name == "radio_control" && operation != "stop" && operation != "pause" && operation != "list") ||
+                name == "play_video" || name == "shell_exec" || name == "adb_exec" ||
+                (plugins.has_tool(name) && plugins.music_route_for_tool(name).is_obj())) return child_music::denied();
+        }
 
         if (name == "run_agent" && agent_orchestrator) {
             const std::string ag = args.get("agent") ? args.get("agent")->as_str() : "";
@@ -6687,7 +6739,7 @@ int main(int argc, char** argv) {
                 prev_seq = music_state.seq;
                 prev_track_id = music_state.track_id;
             }
-            spotify_music.pause_if_playing_async();
+            if (!child) spotify_music.pause_if_playing_async();
             Value req = Value::make_obj();
             req["action"] = Value::make_str("play_exact");
             req["kind"] = Value::make_str(args.get("kind") ? args.get("kind")->as_str("track") : "track");
@@ -6709,6 +6761,10 @@ int main(int argc, char** argv) {
                 }
                 if (!cur.empty()) arr.push(Value::make_str(cur));
                 req["trackIds"] = std::move(arr);
+            }
+            if (child) {
+                req["service"] = Value::make_str("yandex");
+                return safe_music(req, "play_exact", abort);
             }
             const Value ack = call_ym_rpc(std::move(req), 8000, abort);
             if (!ack.get("ok") || !ack.get("ok")->as_bool(false)) {
@@ -7564,7 +7620,7 @@ int main(int argc, char** argv) {
                     Value ma = Value::make_obj();
                     ma["action"] = Value::make_str("play_query");
                     ma["query"] = Value::make_str("новогодние песни");
-                    Value mres = music_router.execute(ma, abort);
+                    Value mres = child ? safe_music(ma, "play_query", abort) : music_router.execute(ma, abort);
                     music_started = music::success(mres);
                 }
             }
@@ -7809,7 +7865,18 @@ int main(int argc, char** argv) {
             bool changed = true;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                if (cfg.assistant.mode == "openai") {
+                const auto listener = assistant.dialog_listener();
+                if (!listener.empty() && listener != cfg.assistant.listener) {
+                    auto it = cfg.saved_listeners.find(listener);
+                    if (it == cfg.saved_listeners.end()) return music::error("listener_changed", "Профиль изменился");
+                    auto& prefs = it->second;
+                    const bool openai = cfg.assistant.mode == "openai";
+                    const bool oauth = cfg.assistant.routing == "chatgpt_oauth";
+                    auto& dest = openai ? prefs.api_voice : oauth ? prefs.oauth_voice : prefs.voice;
+                    chosen = openai || oauth ? normalize_openai_voice(req_voice, dest) : normalize_voice_name(req_voice, dest);
+                    changed = chosen != dest;
+                    dest = chosen;
+                } else if (cfg.assistant.mode == "openai") {
                     // OpenAI has its own voice catalogue; the Gemini normaliser would
                     // map "male" to Puck and the allow-list would then fall back to marin.
                     chosen = normalize_openai_voice(req_voice, cfg.assistant.openai_voice);
@@ -7830,7 +7897,7 @@ int main(int argc, char** argv) {
             push_style_sync_to_launcher(c);
             save_cfg();
             res["ok"] = Value::make_bool(true);
-            res["voice"] = Value::make_str(active_voice(c.assistant));
+            res["voice"] = Value::make_str(chosen);
             // A reconnect is a new session for OpenAI / ChatGPT OAuth: only when the voice really changed.
             res["reloadVoice"] = Value::make_bool(
                 (c.assistant.mode == "openai" || c.assistant.routing == "chatgpt_oauth") ? changed : true);
@@ -7973,6 +8040,7 @@ int main(int argc, char** argv) {
         }
 
         if (name == "manage_memory") {
+            const auto listener = assistant.dialog_listener();
             std::string act = args.get("action") ? args.get("action")->as_str("list") : "list";
             std::string note = args.get("note") ? trim_ws_copy(args.get("note")->as_str()) : "";
             std::string old_note = args.get("old_note") ? trim_ws_copy(args.get("old_note")->as_str()) : "";
@@ -7984,7 +8052,9 @@ int main(int argc, char** argv) {
             DaemonConfig c;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                auto& vec = cfg.assistant.memory_notes;
+                auto* selected = cfg.notes_for(listener);
+                if (!selected) return music::error("listener_changed", "Профиль изменился");
+                auto& vec = *selected;
                 if (act == "add") {
                     if (note.empty()) {
                         err_msg = "note is required for action='add'";
@@ -8074,7 +8144,9 @@ int main(int argc, char** argv) {
                 save_cfg();
             }
             bool semantic_compacted = false;
-            if (act == "compact") {
+            const bool other_listener = !listener.empty() && listener != c.assistant.listener;
+            if (other_listener) c.apply_listener(listener, c.assistant);
+            if (act == "compact" && !other_listener) {
                 size_t mem_bytes = 0;
                 for (const auto& s : c.assistant.memory_notes) mem_bytes += s.size();
                 if (c.assistant.memory_notes.size() > 8 || mem_bytes > 12000) {
@@ -8113,6 +8185,8 @@ int main(int argc, char** argv) {
                             const size_t prev_cnt = c.assistant.memory_notes.size();
                             {
                                 std::lock_guard<std::mutex> lk(cfg_mu);
+                                if (cfg.assistant.listener != c.assistant.listener || cfg.assistant.memory_notes != c.assistant.memory_notes)
+                                    return music::error("listener_changed", "Профиль или заметки изменились");
                                 cfg.assistant.memory_notes = std::move(merged);
                                 cfg.sanitize_and_validate();
                                 c = cfg;
@@ -10712,14 +10786,14 @@ fi
     }
     openstation::NativeWakeDispatcher native_wake([&] {
         try {
-            if (!g_stop.load() && !dictation.capturing()) assistant.trigger_native_wake_session();
+            if (!g_stop.load() && !dictation.capturing() && !assistant.recording_voice()) assistant.trigger_native_wake_session();
         } catch (const std::exception&) {
             LOGE("Assistant", "Native wake session startup failed");
         }
     });
     pulsar_wake.configure(start_cfg);
     audio.set_native_wake_callback([&] {
-        if (!dictation.capturing() && !pulsar_wake.on_native()) native_wake.post();
+        if (!dictation.capturing() && !assistant.recording_voice() && !pulsar_wake.on_native()) native_wake.post();
     });
     audio.set_native_spotter_status_callback([&](bool ready) {
         pulsar_wake.set_native_ready(ready);
@@ -10729,6 +10803,11 @@ fi
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input, float raw_rms,
             float raw_noise, const float* pre_gain) {
+            // Образцы не передаём в диктовку, Wyoming или синхронизацию между колонками.
+            if (assistant.recording_voice()) {
+                assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level());
+                return;
+            }
             // Keyboard dictation owns the microphone while recording.
             if (dictation.capturing()) {
                 pulsar_wake.cancel();
@@ -10764,7 +10843,7 @@ fi
     audio_start_lk.unlock();
 
     audio.set_ws_audio_sink([&](const int16_t* pcm, size_t samples) {
-        http.broadcast_ws_audio(pcm, samples);
+        if (!assistant.recording_voice()) http.broadcast_ws_audio(pcm, samples);
     });
 
     mdns.start(start_cfg.device_hostname, start_cfg.web_port, start_cfg.wyoming.port);
@@ -11070,6 +11149,11 @@ fi
         root["audio"] = std::move(au);
 
         root["assistant"] = assistant.get_status_json();
+        auto registered = Value::make_arr();
+        for (const auto& entry : c.voice_keys) registered.push(Value::make_str(entry.first));
+        root["assistant"]["voiceProfiles"]["registered"] = std::move(registered);
+        auto& recognized = root["assistant"]["voiceProfiles"]["recognized"];
+        if (!c.voice_keys.count(recognized.as_str())) recognized = Value::make_str("");
         if (is_midi) {
             // Expose exact Station Midi armhf VQE+spotter wake state (midi_alice_wake) instead
             // of letting the disabled sherpa-onnx KWS stub mask errors as "выключен".
@@ -12289,6 +12373,9 @@ fi
                     if (const auto* a=v.get("assistant"); a && a->get("listener") &&
                         a->get("listener")->as_str()!=cfg.assistant.listener)
                         return HttpResponse::json("{\"error\":\"Активный профиль изменился. Обновите страницу.\"}",409);
+                    if (const auto* a=v.get("assistant"); a && a->get("childProfile") &&
+                        (!a->get("listener") || !a->get("childProfile")->is_bool()))
+                        return HttpResponse::json("{\"error\":\"Укажите профиль и детский режим\"}",400);
                     c = cfg;
                     const std::string prev_name = cfg.assistant.name;
                     const std::string prev_kws = cfg.assistant.kws_keywords;
@@ -12459,6 +12546,7 @@ fi
                         }
                         c.assistant = std::move(def_ast);
                         c.saved_listeners.clear();
+                        c.voice_keys.clear();
                     }
                     if (wanted.count("audio")) {
                         AudioConfig def_aud;
@@ -13311,6 +13399,8 @@ fi
                                                 ? v.get("session")->as_str() : "";
                 json::Value res = json::Value::make_obj();
                 if (req.method == "POST" && req.path == "/api/dictation/start") {
+                    std::lock_guard<std::mutex> apply(config_apply_mu);
+                    if (assistant.recording_voice()) return HttpResponse::json("{\"error\":\"Идёт запись голоса\"}",409);
                     std::string err;
                     const bool ok = dictation.begin(session, err);
                     res["ok"] = json::Value::make_bool(ok);
@@ -13337,6 +13427,66 @@ fi
                     return HttpResponse::json(dictation.status_json(session_q).dump(-1));
                 }
             }
+            if (req.method == "POST" && req.path == "/api/assistant/voice-profile") {
+                using json::Value;
+                auto result = [](int status, const std::string& message, int samples = 0, bool registered = false) {
+                    auto out = Value::make_obj();
+                    out["ok"] = Value::make_bool(status == 200);
+                    if (!message.empty()) out["error"] = Value::make_str(message);
+                    out["samples"] = Value::make_int(samples);
+                    out["registered"] = Value::make_bool(registered);
+                    return HttpResponse::json(out.dump(-1), status);
+                };
+                Value body;
+                if (!json::Parser::parse(req.body, body) || !body.is_obj()) return result(400,"Нужен JSON");
+                const auto action = music::str(body, "action");
+                const auto current = music::str(body, "current");
+                if (current.empty() || current == "Общий") return result(400,"Выберите именной профиль");
+                std::unique_lock<std::mutex> apply(config_apply_mu);
+                {
+                    std::lock_guard<std::mutex> lock(cfg_mu);
+                    if (current != cfg.assistant.listener) return result(409,"Выбран другой профиль");
+                }
+                if (action == "cancel") {
+                    assistant.cancel_voice_sample();
+                    return result(200,{});
+                }
+                if (assistant.is_active()) return result(409,"Сначала завершите разговор");
+                if (action == "delete") {
+                    assistant.cancel_voice_sample();
+                    std::scoped_lock lock(cfg_mu, save_mu);
+                    auto next = cfg;
+                    next.voice_keys.erase(current);
+                    if (!cfg.commit(next)) return result(500,"Не удалось удалить голос");
+                    return result(200,{});
+                }
+                const auto* step = body.get("step");
+                if (action != "sample" || !music::field(body,"consent").is_bool() ||
+                    !music::field(body,"consent").as_bool(false) || !step || !step->is_num() ||
+                    step->as_int(-1) < 0 || step->as_int() > 2 || step->as_double() != step->as_int())
+                    return result(400,"Подтвердите согласие и номер образца");
+                if (!assistant.voice_model_ready()) return result(503,"Модель WeSpeaker CAM++ недоступна");
+                const uint64_t ticket = (dictation.capturing() || inputs.mic_hardware_muted()) ? 0 :
+                    assistant.begin_voice_sample(current, step->as_int());
+                if (!ticket)
+                    return result(409,"Проверьте номер образца, микрофон и воспроизведение на станции");
+                // Не держим блокировки настроек и записи файла, пока человек говорит.
+                apply.unlock();
+                auto sample = assistant.finish_voice_sample(ticket);
+                apply.lock();
+                std::scoped_lock lock(cfg_mu, save_mu);
+                if (current != cfg.assistant.listener) return result(409,"Профиль изменился");
+                if (sample.status != 200) return result(sample.status, sample.error, sample.count);
+                if (sample.count != 3) return result(200,{},sample.count,false);
+                if (!assistant.consume_voice_sample(sample.ticket)) return result(409,"Запись отменена");
+                for (const auto& [name,key] : cfg.voice_keys)
+                    if (name != current && voice_similarity(key, sample.key) >= 0.65f)
+                        return result(409,"Похожий голос уже зарегистрирован в другом профиле");
+                auto next = cfg;
+                next.voice_keys[current] = std::move(sample.key);
+                if (!cfg.commit(next)) return result(500,"Не удалось сохранить голосовой профиль");
+                return result(200,{},3,true);
+            }
             if (req.method == "POST" && req.path == "/api/assistant/listener") {
                 json::Value v;
                 if (!json::Parser::parse(req.body,v) || !v.get("action") || !v.get("name") || !v.get("current"))
@@ -13346,6 +13496,7 @@ fi
                 const std::string action = v.get("action")->as_str();
                 const std::string target_name = trim_ws_copy(v.get("name")->as_str());
                 const std::string current_name = v.get("current")->as_str();
+                if (assistant.recording_voice()) return HttpResponse::json("{\"error\":\"Остановите запись голоса\"}",409);
                 if (action == "delete") {
                     // Валидируем и очищаем тематическую память удаляемого не-текущего профиля ДО публикации имени для пересоздания.
                     DaemonConfig probe;

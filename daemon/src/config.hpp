@@ -208,31 +208,22 @@ struct AssistantConfig {
     bool gemini_code_execution = false;            // tools: { codeExecution: {} } (unsupported in Live API)
     bool agent_mode = true;
     bool echo_guard = true;
-    // По умолчанию перебивание ответа работает только по имени; прежние режимы выбираются вручную.
-    std::string voice_barge_in_mode = "name"; // name | smart | full | commands | off
+    std::string voice_barge_in_mode = "name"; // name | natural | off
     // Уровень чувствительности умного перебивания на базе Silero VAD.
     std::string voice_barge_in_sensitivity = "medium"; // low | medium | high
     // Временная привязка активного диалога к голосу инициатора без сохранения биометрии на диске.
     bool caller_voice_lock = true;
+    bool child_profile = false;
     // Разрешение сохранять компактные тематические сводки разговоров; по умолчанию отключено.
     bool topic_memory_enabled = false;
     // Проверяет, разрешено ли прерывание ответа по имени ассистента (все режимы, кроме off).
     bool wake_interrupt_enabled() const {
-        return voice_barge_in_mode == "name" || voice_barge_in_mode == "commands" ||
-               voice_barge_in_mode == "smart" || voice_barge_in_mode == "full";
+        return voice_barge_in_mode == "name" || voice_barge_in_mode == "natural";
     }
     // Проверяет, активен ли строгий режим перебивания только по имени.
     bool name_only_voice_barge_in() const { return voice_barge_in_mode == "name"; }
-    // Проверяет, разрешены ли отдельные команды остановки («стоп», «замолчи», «хватит») при ответе.
-    bool voice_commands_enabled() const {
-        return voice_barge_in_mode == "smart" || voice_barge_in_mode == "full" ||
-               voice_barge_in_mode == "commands";
-    }
-    bool full_voice_barge_in() const { return voice_barge_in_mode == "full"; }
-    // Проверяет, включён ли режим умного перебивания с Silero VAD.
-    bool smart_voice_barge_in() const { return voice_barge_in_mode == "smart"; }
-    // Проверяет, разрешено ли перебивание произвольной речью (smart или full).
-    bool speech_voice_barge_in() const { return voice_barge_in_mode == "smart" || voice_barge_in_mode == "full"; }
+    // Даже в естественном режиме локальное «стоп» не обходит проверку диктора.
+    bool speech_voice_barge_in() const { return voice_barge_in_mode == "natural" && caller_voice_lock; }
     bool quiet_whisper_reply = false;
     bool speaker_recognition = true;
     int pre_roll_ms = 750;
@@ -408,6 +399,8 @@ struct AccessibilityConfig {
 struct ListenerPreferences {
     std::string voice = "Aoede";
     std::vector<std::string> notes;
+    std::string api_voice = "marin", oauth_voice = "marin", delivery = "natural";
+    bool child = false;
 };
 
 struct DaemonConfig {
@@ -423,6 +416,10 @@ struct DaemonConfig {
     AssistantConfig assistant;
     // The active profile lives in assistant so existing tools always see its notes.
     std::map<std::string, ListenerPreferences> saved_listeners;
+    // Только приватная часть конфигурации, не публикуется через to_json() и экспорт настроек.
+    std::map<std::string, std::vector<float>> voice_keys;
+    bool apply_listener(const std::string& name, AssistantConfig& target) const;
+    std::vector<std::string>* notes_for(const std::string& name);
     bool change_listener(const std::string& action, const std::string& name);
     WyomingConfig wyoming;
     MqttConfig mqtt;

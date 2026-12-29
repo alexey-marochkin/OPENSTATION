@@ -321,7 +321,7 @@ WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
     WakeWordSettings ww;
     const bool voice_enabled = c.enabled && is_voice_mode(c.mode);
     const bool wyo_kws = (c.mode == "wyoming" && wyoming_local_kws && c.wake_word_enabled);
-    const bool command_barge = voice_enabled && c.voice_commands_enabled();
+    const bool command_barge = voice_enabled && c.wake_interrupt_enabled();
     ww.quick_music_commands = voice_enabled && c.wake_word_enabled && c.quick_music_commands;
     const bool quick_alert_stop = voice_enabled && (c.wake_word_enabled || c.quick_music_commands);
     ww.kws_enabled = wyo_kws || (voice_enabled && ((c.wake_word_enabled && !stock_active) || command_barge || ww.quick_music_commands || quick_alert_stop));
@@ -330,7 +330,7 @@ WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
     ww.giga_ezh_threshold = c.giga_ezh_threshold;
     ww.enabled = ww.kws_enabled || ww.quick_commands || ww.giga_ezh_enabled;
     ww.idle_guard = c.kws_idle_guard;
-    ww.name_only = c.name_only_voice_barge_in();
+    ww.name_only = true; // Отдельное стоп-слово не обходит верификацию.
     ww.keywords = c.wake_word_enabled ? c.kws_keywords : "";
     if (!wyo_kws && (command_barge || ww.quick_music_commands || quick_alert_stop)) ww.stop_keywords = with_voice_stop_keywords("", mic_sensitivity);
     ww.threshold = c.kws_threshold;
@@ -387,6 +387,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     }
     cb_ = std::move(cb);
     topics_.start(cb_.topic_memory_path, cfg.listener, cfg.topic_memory_enabled);
+    speaker_model_.load(cb_.speaker_model_path, cb_.speaker_lib_dir);
     running_.store(true);
     set_state(AssistantState::Idle);
     prepare_smart_barge_vad(cfg);
@@ -429,7 +430,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
         if (idle && !reply_pending && is_stock_wake_active(c) && !is_voice_stop_keyword(kw)) return;
         const auto action = wake_keyword_action(is_voice_stop_keyword(kw), c.wake_word_enabled,
                                                 c.wake_interrupt_enabled(), idle, reply_pending,
-                                                alarm_ringing_now, c.name_only_voice_barge_in());
+                                                alarm_ringing_now, true);
         switch (action) {
             case WakeKeywordAction::Stop:
                 if (!idle && caller_bound_.load()) {
@@ -482,6 +483,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
 }
 
 void AssistantManager::stop() {
+    enrollment_.cancel();
     stop_warm_worker();
     last_wake_reference_ms_.store(0);
     announce_stop_.store(true);
@@ -584,10 +586,9 @@ void AssistantManager::start_voice_stop_worker() {
 
 void AssistantManager::invalidate_full_barge() {
     full_capture_epoch_.fetch_add(1);
+    neural_.reset_segment();
     {
         std::lock_guard<std::mutex> lk(barge_mu_);
-        barge_onset_.reset();
-        barge_in_.reset();
         smart_barge_vad_.reset_state();
     }
     {
@@ -603,7 +604,7 @@ void AssistantManager::invalidate_full_barge() {
 
 // Лениво загружает Silero VAD вне cfg_mu_ и barge_mu_, затем передаёт готовый экземпляр под barge_mu_.
 void AssistantManager::prepare_smart_barge_vad(const AssistantConfig& cfg) {
-    if (!cfg.smart_voice_barge_in()) return;
+    if (!cfg.speech_voice_barge_in() || !speaker_model_.ready()) return;
     std::lock_guard<std::mutex> load_lk(smart_vad_load_mu_);
     if (smart_vad_ready_.load(std::memory_order_acquire) || smart_vad_load_attempted_) return;
     smart_vad_load_attempted_ = true;
@@ -620,7 +621,7 @@ void AssistantManager::prepare_smart_barge_vad(const AssistantConfig& cfg) {
         LOGI("Assistant", "Smart barge-in Silero VAD ready");
     } else {
         smart_vad_ready_.store(false, std::memory_order_release);
-        LOGW("Assistant", "Smart barge-in Silero VAD unavailable (%s); degrading to commands mode",
+        LOGW("Assistant", "Silero VAD unavailable (%s); only the wake name can interrupt",
              candidate.last_error().c_str());
     }
 }
@@ -696,7 +697,8 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         // mid-session must end it instead of letting it reconnect with the other one.
         if (!cfg.enabled || !is_voice_mode(cfg.mode) || cfg.mode != cfg_.mode ||
             cfg.listener != cfg_.listener || cfg.topic_memory_enabled != cfg_.topic_memory_enabled ||
-            cfg.caller_voice_lock != cfg_.caller_voice_lock ||
+            cfg.caller_voice_lock != cfg_.caller_voice_lock || cfg.child_profile != cfg_.child_profile ||
+            cfg.voice_barge_in_mode != cfg_.voice_barge_in_mode ||
             active_api_key(cfg) != active_api_key(cfg_) ||
             openai_live::settings_changed(cfg, cfg_) ||
             cfg.gemini_fallback_keys != cfg_.gemini_fallback_keys ||
@@ -735,7 +737,9 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
             std::thread([]() { GigaAmAsr::shared().unload(); }).detach();
         }
     }
-    topics_.configure(cfg.listener, cfg.topic_memory_enabled);
+    if (stop_cur) enrollment_.cancel();
+    const auto listener = dialog_listener();
+    topics_.configure(stop_cur || listener.empty() ? cfg.listener : listener, cfg.topic_memory_enabled);
     {
         std::lock_guard<std::mutex> kplk(key_pool_mu_);
         if (!gemini_key_pool_) gemini_key_pool_ = std::make_shared<GeminiKeyPool>();
@@ -791,10 +795,10 @@ void AssistantManager::set_mic_muted(bool muted) {
     last_wake_reference_ms_.store(0);
     invalidate_full_barge();
     if (muted) {
+        enrollment_.cancel();
         if (remote_turn_.load() && cb_.stop_remote_capture) cb_.stop_remote_capture();
         {
             std::lock_guard<std::mutex> blk(barge_mu_);
-            barge_in_.reset();
             smart_barge_vad_.reset_state();
         }
         {
@@ -813,6 +817,7 @@ void AssistantManager::set_mic_muted(bool muted) {
 
 void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms,
                                       bool vqe_input, float raw_rms, float raw_noise, bool echo_aligned) {
+    if (enrollment_.capture(samples, count)) return;
     if (remote_turn_.load() || !samples || count == 0 || !running_.load() || mic_muted_.load()) {
         last_wake_reference_ms_.store(0);
         return;
@@ -854,18 +859,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     const float activity_thresh = vqe_input
         ? vqe_raw_activity_threshold(activity_noise)
         : dialogue_activity_threshold(activity_noise);
-    // OpenAI and Gemini full barge-in: after the barge-in gate has fired (>= kTriggerFrames
-    // of proven speech) the activity stamp must keep running through the playback tail,
-    // otherwise a short command right after "stop"/"next" never commits or refreshes listening.
-    bool voice_gate_playback = reply_guard_active;
-    if (reply_guard_active) {
-        bool latched = false;
-        {
-            std::lock_guard<std::mutex> blk(barge_mu_);
-            latched = barge_in_.latched;
-        }
-        voice_gate_playback = !latched;
-    }
+    const bool voice_gate_playback = reply_guard_active;
     if (c.speaker_recognition) {
         if (!playback_active && !reply_active && now_ms >= wake_suppress_until_ms_.load()) {
             std::lock_guard<std::mutex> slk(speaker_mu_);
@@ -893,12 +887,9 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     // Audio can outlive the provider's Speaking state. Keep reference checking
     // enabled for that tail and for Thinking when listening for a local stop.
     const bool local_reply = should_allow_wake_interrupt(reply_active || playback_active, capture.local_echo_checked);
-    const bool command_barge = c.voice_commands_enabled();
-    const bool command_listening = command_barge && (!playback_active || capture.local_echo_checked) &&
-        (st == AssistantState::Listening || st == AssistantState::Thinking || st == AssistantState::Connecting);
     const bool wake_during_reply = local_reply && c.wake_interrupt_enabled();
     const bool alarm_ringing = cb_.is_alarm_ringing && cb_.is_alarm_ringing();
-    if (idle || local_reply || command_listening) {
+    if (idle || local_reply) {
         const bool reply_tail = capture.local_echo_checked && allow_voice_reply_tail(
             idle, playback_active, c.wake_interrupt_enabled(), session_abort_.load());
         if (idle && !reply_tail && !alarm_ringing && (now_ms < wake_suppress_until_ms_.load() || playback_active)) return;
@@ -1014,12 +1005,11 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
             c.wake_word_enabled && cb_.is_music_playing && cb_.is_music_playing();
         // Quick name-free "Стоп" / "Хватит" / "Замолчи" while an alarm or timer rings.
         const bool alert_stop_listen = idle && alarm_ringing && (c.wake_word_enabled || c.quick_music_commands);
-        if (alert_stop_listen || (music && c.quick_music_commands) || command_listening || wake_during_reply ||
+        if (alert_stop_listen || (music && c.quick_music_commands) || wake_during_reply ||
             ((idle || wake_during_reply) &&
              (!stock_active ? (c.wake_word_enabled || (idle && c.quick_commands)) : (idle && c.quick_commands)))) {
             wake_word_.set_paused(false);
-            const bool check_echo = wake_during_reply || alert_stop_listen ||
-                (physical_playback && capture.local_echo_checked && command_listening);
+            const bool check_echo = wake_during_reply || alert_stop_listen;
             wake_word_.feed_audio_16k(samples, count, noise_rms, check_echo, capture_end_sample, music);
         } else if ((!idle && !wake_during_reply) || stock_active) {
             wake_word_.set_paused(true);
@@ -1034,12 +1024,43 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     if (text_only_session_.load() || session_abort_ || capture_sid != session_seq_.load() ||
         capture_epoch != full_capture_epoch_.load()) return;
 
+    // Уровень до АРУ сравниваем с выходом динамика до передачи фрагмента нейросети.
+    bool echo_explained = false;
+    if (playback_active && raw_rms >= 0.0f) {
+        std::lock_guard<std::mutex> elk(echo_mu_);
+        echo_explained = echo_tracker_.observe(raw_rms, raw_noise, echo_aligned, vqe_input);
+        const auto peak = echo_tracker_.reference_peak();
+        if (vqe_input && peak > 1400.0f && raw_rms < std::clamp(peak * 0.035f, 105.0f, 145.0f))
+            echo_explained = true;
+    }
     // До этой границы исходный звук нужен только локальному детектору имени. Дальше
     // и сетевой буфер, и таймеры, и обработчик коротких команд видят один и тот же голос.
     std::vector<int16_t> verified;
     const bool bound = caller_bound_.load();
     bool admitted = !bound;
-    if (bound && (!reply_guard_active || c.speech_voice_barge_in())) {
+    const bool neural = bound && neural_.active();
+    const bool natural = neural && c.speech_voice_barge_in() && smart_vad_ready_ && vqe_input;
+    if (neural && reply_guard_active && !natural && !openai_live::selected(c)) return;
+    if (neural && (!reply_guard_active || natural)) {
+        bool voiced = false;
+        if (reply_guard_active) {
+            std::lock_guard<std::mutex> lock(barge_mu_);
+            if (echo_explained) {
+                smart_barge_noise_rejected_.fetch_add(1);
+                smart_barge_vad_.reset_state();
+                neural_.reset_segment();
+                return;
+            }
+            auto result = smart_barge_vad_.feed_pcm_16k(samples, count);
+            voiced = result.evaluated && result.prob >= 0.55f;
+        }
+        const bool loud = activity_rms >= activity_thresh;
+        verified = neural_.feed(samples, count, loud, reply_guard_active, voiced);
+        admitted = !verified.empty();
+        if (!admitted && !openai_live::selected(c)) return;
+        if (!admitted) verified.resize(count, 0);
+        samples = verified.data(); count = verified.size();
+    } else if (bound && !reply_guard_active) {
         std::lock_guard<std::mutex> lk(caller_mu_);
         if (!caller_bound_ || capture_sid != session_seq_.load() || capture_epoch != full_capture_epoch_.load()) return;
         const auto result = caller_voice_.feed(samples, count, noise_rms, verified);
@@ -1051,9 +1072,14 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         count = verified.size();
         if (!admitted) rms = raw_rms = 0.0f;
     }
-    const bool speech = admitted && activity_rms >= activity_thresh;
+    const bool speech = admitted && (neural || activity_rms >= activity_thresh);
+    if (speech && (!reply_guard_active || neural) && !child_restricted_) {
+        std::lock_guard<std::mutex> lock(speaker_mu_);
+        dialog_speaker_.observe(samples, count, noise_rms, now_ms);
+        if (likely_child(dialog_speaker_.snapshot())) child_restricted_ = true;
+    }
     if (!reply_guard_active && speech) last_speech_ms_.store(now_ms);
-    const bool voice_active = vqe_input ? (!voice_gate_playback && speech) :
+    const bool voice_active = (vqe_input || neural) ? (!voice_gate_playback && speech) :
         (admitted && should_update_live_voice_ms(activity_rms, activity_noise, voice_gate_playback));
     if (voice_active) last_voice_ms_.store(now_ms);
     if (uses_openai(c) || uses_chatgpt_oauth(c)) {
@@ -1072,7 +1098,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         std::lock_guard<std::mutex> lk(tx_mu_);
         if (pending_full_.active) {
             staged_continuation = true;
-            if (pending_full_.sid == capture_sid && pending_full_.epoch == capture_epoch &&
+            if (neural && admitted && pending_full_.sid == capture_sid && pending_full_.epoch == capture_epoch &&
                 capture_epoch == full_capture_epoch_.load() && !session_abort_.load()) {
                 if (pending_full_.pcm.size() + count <= kMaxConnectingPcmSamples)
                     pending_full_.pcm.insert(pending_full_.pcm.end(), samples, samples + count);
@@ -1087,67 +1113,10 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     }
     if (staged_continuation) return;
 
-    // Only full mode sends speech over playback to the provider. Commands are
-    // handled locally above; off also blocks wake-name interruption. This policy
-    // is independent of echo_guard so disabling AEC protection cannot enable barge-in.
-
-    // Echo Guard / hardware-AEC barge-in gate during TTS playback. A level the EchoTracker
-    // explains as the station's own voice (residual after the hardware AEC, normalised by the
-    // AGC) is silence to the gate: it must never cut the reply and commit the echo as a turn.
-    bool echo_explained = false;
-    float echo_pred = 0.0f;
-    float echo_ref_peak = 0.0f;
-    if (playback_active && raw_rms >= 0.0f) {
-        std::lock_guard<std::mutex> elk(echo_mu_);
-        echo_explained = echo_tracker_.observe(raw_rms, raw_noise, echo_aligned, vqe_input);
-        echo_pred = echo_tracker_.predicted();
-        echo_ref_peak = echo_tracker_.reference_peak();
-    }
-    // Non-linear speaker enclosure harmonics passing VQE/Clarity Vx during loud TTS
-    // sit well below real near-end speech (~65..135 raw PCM while reference peak > 1400).
-    // Suppress those low residual tails so Full Barge-In never chops Alice's own speech.
-    if (!echo_explained && playback_active && c.echo_guard && vqe_input &&
-        raw_rms >= 0.0f && echo_ref_peak > 1400.0f) {
-        const float nonlinear_floor = std::min(145.0f, std::max(105.0f, echo_ref_peak * 0.035f));
-        if (raw_rms < nonlinear_floor) {
-            echo_explained = true;
-        }
-    }
-    // У Live нет ручной отмены реплики. Сохраняем непрерывный PCM после VQE, но не
-    // обходим настройки перебивания и защиту от эха. Локальные команды уже обработаны выше.
-    const bool smart_active = c.smart_voice_barge_in() && smart_vad_ready_.load(std::memory_order_acquire);
-    const bool speech_barge_enabled = c.full_voice_barge_in() || smart_active;
-    const SmartBargeSensitivity smart_sensitivity = parse_smart_barge_sensitivity(c.voice_barge_in_sensitivity);
+    // Никакой уровень громкости или VAD сам по себе не разрешает перебивание.
+    const bool confirmed_barge = natural && admitted && !echo_explained;
     if (openai_live::selected(c)) {
-        bool smart_latched = false;
-        if (smart_active) {
-            std::lock_guard<std::mutex> blk(barge_mu_);
-            const bool echo_flag = echo_explained && vqe_input;
-            const bool frame_echo_rejected = c.echo_guard && echo_flag;
-            SileroBargeVad::StepResult vad_step{};
-            const bool energy_above = smart_barge_energy_above_threshold(
-                rms, noise_rms, smart_sensitivity, raw_rms, raw_noise);
-            if (reply_guard_active && (vqe_input || !c.echo_guard) && !barge_in_.latched &&
-                !frame_echo_rejected && (energy_above || barge_in_.voiced_windows > 0) &&
-                smart_barge_vad_.is_loaded()) {
-                vad_step = smart_barge_vad_.feed_pcm_16k(samples, count);
-            }
-            const auto res = barge_in_.feed_smart(
-                rms, noise_rms, reply_guard_active, vqe_input, c.echo_guard,
-                true, smart_sensitivity, vad_step.evaluated, vad_step.prob,
-                echo_flag, raw_rms, raw_noise);
-            if (barge_in_.frame_noise_rejected) {
-                smart_barge_noise_rejected_.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (res == BargeInGate::Result::TriggerBargeIn) {
-                smart_barge_triggered_.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (barge_in_.speech_frames == 0 && !barge_in_.latched) {
-                smart_barge_vad_.reset_state();
-            }
-            smart_latched = barge_in_.latched;
-        }
-        const bool pass = openai_live::allow_input(c, reply_guard_active, vqe_input, echo_explained, smart_latched);
+        const bool pass = openai_live::allow_input(c, reply_guard_active, vqe_input, echo_explained, confirmed_barge);
         std::lock_guard<std::mutex> lk(tx_mu_);
         if (capture_sid != session_seq_.load() || capture_epoch != full_capture_epoch_.load() ||
             session_abort_ || mic_muted_ || text_queue_closed_ || text_only_session_ || remote_turn_) return;
@@ -1173,81 +1142,14 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         if (state_.load() == st && session_seq_.load() == capture_sid &&
             full_capture_epoch_.load() == capture_epoch) {
             const bool eligible = drained && vqe_input && c.follow_up_sec > 0 &&
-                !speech_barge_enabled && !session_abort_ && !mic_muted_ && !remote_turn_;
+                !neural && !session_abort_ && !mic_muted_ && !remote_turn_;
             followup_onset_.observe(samples, count, raw_rms, raw_noise, now_ms,
                                     eligible, echo_explained);
         }
     }
-    bool trigger_barge_now = false;
-    bool triggered_smart = false;
-    float triggered_vad_prob = 0.0f;
-    std::vector<int16_t> onset;
-    {
-        std::lock_guard<std::mutex> blk(barge_mu_);
-        const int64_t last_barge = last_full_barge_ms_.load(std::memory_order_relaxed);
-        const bool barge_cooldown = (last_barge > 0 && now_ms >= last_barge && (now_ms - last_barge) < 450);
-        const bool allow_barge = speech_barge_enabled && !barge_cooldown;
-        const bool eligible = allow_barge && reply_guard_active &&
-            capture_sid == session_seq_.load() && capture_epoch == full_capture_epoch_.load() &&
-            !session_abort_.load() && !mic_muted_.load() && !remote_turn_.load();
-        if (eligible && barge_onset_.begin_frame(capture_sid, capture_epoch, now_ms, count)) {
-            barge_in_.reset();
-            smart_barge_vad_.reset_state();
-        }
-        const bool echo_flag = echo_explained && vqe_input;
-        BargeInGate::Result res = BargeInGate::Result::Drop;
-        if (smart_active) {
-            SileroBargeVad::StepResult vad_step{};
-            const bool frame_echo_rejected = c.echo_guard && echo_flag;
-            const bool energy_above = smart_barge_energy_above_threshold(
-                rms, noise_rms, smart_sensitivity, raw_rms, raw_noise);
-            if (reply_guard_active && allow_barge && (vqe_input || !c.echo_guard) &&
-                !barge_in_.latched && !frame_echo_rejected &&
-                (energy_above || barge_in_.voiced_windows > 0) &&
-                smart_barge_vad_.is_loaded()) {
-                vad_step = smart_barge_vad_.feed_pcm_16k(samples, count);
-            }
-            res = barge_in_.feed_smart(
-                rms, noise_rms, reply_guard_active, vqe_input, c.echo_guard,
-                allow_barge, smart_sensitivity, vad_step.evaluated, vad_step.prob,
-                echo_flag, raw_rms, raw_noise);
-            if (barge_in_.frame_noise_rejected) {
-                smart_barge_noise_rejected_.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (barge_in_.speech_frames == 0) {
-                smart_barge_vad_.reset_state();
-            }
-        } else {
-            res = barge_in_.feed(rms, noise_rms, reply_guard_active, vqe_input, c.echo_guard,
-                                 allow_barge, echo_flag, raw_rms, raw_noise);
-        }
-        if (eligible && res != BargeInGate::Result::Pass) {
-            barge_onset_.observe(samples, count, barge_in_.frame_candidate,
-                                 barge_in_.frame_echo_rejected, barge_in_.speech_frames);
-            if (smart_active && barge_in_.frame_noise_trim) {
-                barge_onset_.trim_to_recent_frames(2);
-            }
-        } else {
-            barge_onset_.clear_window();
-        }
-        if (res == BargeInGate::Result::Drop) return;
-        trigger_barge_now = res == BargeInGate::Result::TriggerBargeIn;
-        if (trigger_barge_now) {
-            onset = barge_onset_.take();
-            if (!eligible || onset.empty()) {
-                barge_in_.reset();
-                smart_barge_vad_.reset_state();
-                return;
-            }
-            if (smart_active) {
-                triggered_smart = true;
-                triggered_vad_prob = barge_in_.last_vad_prob;
-                smart_barge_triggered_.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-    }
-
-    if (trigger_barge_now) {
+    if (reply_guard_active) {
+        if (!confirmed_barge || verified.empty() || now_ms - last_full_barge_ms_.load() < 450) return;
+        smart_barge_triggered_.fetch_add(1);
         last_full_barge_ms_.store(now_ms, std::memory_order_relaxed);
         {
             // Serialize with ModelAudio: no old chunk may be enqueued after this clear.
@@ -1259,7 +1161,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
                 tx_pcm_epoch_.fetch_add(1);
                 tx_pcm_.clear();
                 full_protected_epoch_.store(0);
-                pending_full_ = {capture_sid, capture_epoch, 0, true, false, now_ms, std::move(onset)};
+                pending_full_ = {capture_sid, capture_epoch, 0, true, false, now_ms, std::move(verified)};
             }
             if (cb_.clear_playback) cb_.clear_playback();
         }
@@ -1272,9 +1174,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
                 capture_epoch != full_capture_epoch_.load() || session_abort_.load()) return;
             pending_full_.sequence = barge_in_seq_.fetch_add(1, std::memory_order_release) + 1;
             pending_full_.published = true;
-            LOGI("Assistant", "%s interruption staged: %zu ms (rms=%.0f raw=%.0f noise=%.0f echo=%.0f vad=%.2f)",
-                 triggered_smart ? "Smart" : "Full",
-                 pending_full_.pcm.size() / 16, rms, raw_rms, noise_rms, echo_pred, triggered_vad_prob);
+            LOGI("Assistant", "Verified caller interruption: %zu ms", pending_full_.pcm.size() / 16);
         }
         tx_cv_.notify_one();
         return; // the triggering frame is already in onset, exactly once
@@ -1379,9 +1279,12 @@ void AssistantManager::feed_remote_audio_16k(const int16_t* samples, size_t coun
         std::lock_guard<std::mutex> clk(cfg_mu_);
         sp_enabled = cfg_.speaker_recognition;
     }
-    if (sp_enabled) {
+    {
         std::lock_guard<std::mutex> slk(speaker_mu_);
-        speaker_classifier_.observe(samples, count, 60.0f, steady_now_ms());
+        const auto now = steady_now_ms();
+        if (sp_enabled) speaker_classifier_.observe(samples, count, 60.0f, now);
+        dialog_speaker_.observe(samples, count, 60.0f, now);
+        if (likely_child(dialog_speaker_.snapshot())) child_restricted_ = true;
     }
     std::lock_guard<std::mutex> lk(tx_mu_);
     if (!remote_recording_.load()) return;
@@ -1448,7 +1351,7 @@ void AssistantManager::handle_voice_stop(bool bare_stop, uint64_t expected_epoch
                                st == AssistantState::Connecting;
     const bool playback = cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active();
     const bool idle = st == AssistantState::Idle || st == AssistantState::Error;
-    const bool reply_tail = allow_voice_reply_tail(idle, playback, c.voice_commands_enabled(), session_abort_.load());
+    const bool reply_tail = allow_voice_reply_tail(idle, playback, c.wake_interrupt_enabled(), session_abort_.load());
     const bool alarm_ringing_now = cb_.is_alarm_ringing && cb_.is_alarm_ringing();
     if (steady_now_ms() < wake_suppress_until_ms_.load() && !reply_tail && !alarm_ringing_now) return;
     if (idle && alarm_ringing_now && cb_.quick_command) {
@@ -1459,7 +1362,7 @@ void AssistantManager::handle_voice_stop(bool bare_stop, uint64_t expected_epoch
     }
     const bool initial = initial_wake_command_.load();
     const auto target = voice_stop_target(reply_pending, playback, is_active(),
-        c.voice_commands_enabled(), c.quick_commands, bare_stop,
+        false, c.quick_commands, bare_stop,
         steady_now_ms() < named_reply_stop_until_ms_.load(), initial,
         initial && bare_stop && cb_.is_music_playing && cb_.is_music_playing());
     if (target == VoiceStopTarget::Ignore) return;
@@ -1673,6 +1576,7 @@ void AssistantManager::announcement_worker_loop() {
     constexpr int kMaxStartAttempts = 20;
     int failed_starts = 0;
     while (!announce_stop_.load()) {
+        enrollment_.expire();
         std::pair<std::string, std::string> item;
         {
             std::unique_lock<std::mutex> lk(announce_mu_);
@@ -1683,7 +1587,7 @@ void AssistantManager::announcement_worker_loop() {
             if (announce_queue_.empty()) continue;
             // Never interrupt a live dialog: wait for a natural pause. The predicate above is
             // already true while the queue is non-empty, so sleep here instead of spinning.
-            if (is_active() || !running_.load()) {
+            if (is_active() || enrollment_.recording() || !running_.load()) {
                 announce_cv_.wait_for(lk, std::chrono::milliseconds(300), [this] { return announce_stop_.load(); });
                 continue;
             }
@@ -1714,17 +1618,48 @@ void AssistantManager::announcement_worker_loop() {
     }
 }
 
+// На время записи никакая детекция имени не открывает сетевую сессию.
+uint64_t AssistantManager::begin_voice_sample(const std::string& listener, int step) {
+    std::unique_lock<std::mutex> ctrl(session_ctrl_mu_, std::try_to_lock);
+    if (!ctrl || !running_ || mic_muted_ || is_active() || !speaker_model_.ready() ||
+        (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active())) return 0;
+    std::lock_guard<std::mutex> cfg_lock(cfg_mu_);
+    if (!cfg_.enabled || !is_voice_mode(cfg_.mode) || cfg_.listener != listener) return 0;
+    const uint64_t ticket = enrollment_.begin(listener, step);
+    if (!ticket) return 0;
+    wake_word_.set_paused(true);
+    std::lock_guard<std::mutex> pre(pre_mu_);
+    pre_count_ = pre_head_ = 0;
+    return ticket;
+}
+
+// Короткие команды музыки могут приходить без активного сетевого диалога.
+bool AssistantManager::child_quick_command() const {
+    if (is_active()) return child_restricted();
+    { std::lock_guard<std::mutex> lock(cfg_mu_); if (cfg_.child_profile) return true; }
+    std::lock_guard<std::mutex> lock(speaker_mu_);
+    const auto snapshot = speaker_classifier_.snapshot();
+    return likely_child(snapshot) && steady_now_ms() - snapshot.updated_ms <= 2000;
+}
+
+std::string AssistantManager::dialog_listener() const {
+    std::lock_guard<std::mutex> lock(listener_mu_);
+    return dialog_listener_;
+}
+
 // KWS может отстать от записи на несколько сотен миллисекунд. Для сравнения голоса
 // нельзя брать конец очереди: в нём уже может говорить другой человек.
-std::vector<int16_t> AssistantManager::wake_voice_sample(uint64_t detected_end, const RecoveredWake* recovered) {
+std::vector<int16_t> AssistantManager::wake_voice_sample(uint64_t detected_end, const RecoveredWake* recovered, uint64_t* end) {
     constexpr size_t window = 1100 * 16;
     if (recovered) {
         const auto& pcm = recovered->pcm;
+        if (end) *end = recovered->end_sample - std::min<uint64_t>(recovered->end_sample, pcm.size() - std::min(pcm.size(),window));
         return {pcm.begin(), pcm.begin() + std::min(pcm.size(), window)};
     }
     std::lock_guard<std::mutex> lk(pre_mu_);
     if (detected_end > pre_end_sample_ || !pre_count_ || pre_ring_.empty()) return {};
     const uint64_t lag = detected_end ? pre_end_sample_ - detected_end : 0;
+    if (end) *end = pre_end_sample_ - lag;
     if (lag >= pre_count_) return {};
     const size_t take = std::min(window, pre_count_ - static_cast<size_t>(lag));
     const size_t first = (pre_head_ + pre_ring_.size() - take - static_cast<size_t>(lag)) % pre_ring_.size();
@@ -1735,6 +1670,10 @@ std::vector<int16_t> AssistantManager::wake_voice_sample(uint64_t detected_end, 
 
 // Проверяем также очередь, накопленную за время детекции, включая «имя + команда».
 void AssistantManager::filter_buffered_audio(std::vector<int16_t>& pcm) {
+    if (neural_.active()) {
+        if (!neural_.matches(pcm)) pcm.clear();
+        return;
+    }
     std::vector<int16_t> verified;
     std::lock_guard<std::mutex> lk(caller_mu_);
     caller_voice_.reset_segment();
@@ -1744,6 +1683,7 @@ void AssistantManager::filter_buffered_audio(std::vector<int16_t>& pcm) {
 
 // Голосовой образец действителен только в пределах одного диалога.
 void AssistantManager::reset_caller() {
+    neural_.reset();
     std::lock_guard<std::mutex> lk(caller_mu_);
     caller_voice_.reset();
     caller_bound_.store(false);
@@ -1800,7 +1740,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
 
     std::lock_guard<std::mutex> ctrl_lk(session_ctrl_mu_);
     // stop() may have joined the session thread while we waited for the lock; don't spawn an unjoined one.
-    if (!running_.load()) return false;
+    if (!running_.load() || enrollment_.recording()) return false;
     if (session_thread_.joinable() && session_thread_.get_id() == std::this_thread::get_id()) {
         LOGW("Assistant", "start_session_internal refused re-entrant call from session_thread_ (wake_kw=%s)", wake_kw.c_str());
         return false;
@@ -1815,6 +1755,8 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     const bool web_text = live_text_only(src == TriggerSource::Text, style == SessionStyle::Normal, announcement);
     // Serialize the choice of enqueue vs. fresh session with other starts.
     // The worker can finish concurrently, so recheck admission under tx_mu_.
+    if (web_text && is_active() && !session_abort_.load() && dialog_listener() != c.listener)
+        stop_session("different_text_listener");
     if (web_text && is_active() && !session_abort_.load()) {
         // Decide what "stop" refers to while the reply is still audible. Waiting
         // behind that reply would route the same word to the alarm or music.
@@ -1863,14 +1805,43 @@ bool AssistantManager::start_session_internal(TriggerSource src,
             pre_end_sample_ - recovered->end_sample > pre_count_) return false;
     }
     const bool bind_caller = src == TriggerSource::WakeWord && c.caller_voice_lock;
-    const auto voice = bind_caller ? wake_voice_sample(detected_end, recovered) : std::vector<int16_t>{};
+    uint64_t verified_until = 0;
+    const auto voice = src == TriggerSource::WakeWord ? wake_voice_sample(detected_end, recovered, &verified_until) : VoicePcm{};
+    const VoiceKeys keys = src == TriggerSource::WakeWord && cb_.voice_keys ? cb_.voice_keys() : VoiceKeys{};
+    const bool neural_available = bind_caller && speaker_model_.ready();
+    const auto wake_key = neural_available ? speaker_model_.extract(voice, 200) : VoiceVector{};
+    if (neural_available && wake_key.empty()) return false;
+    const std::string recognized = identify_voice(keys, wake_key);
+    // Уже оценённое имя передаём один раз. Хвост, накопленный во время расчёта CAM++,
+    // проверяем отдельными окнами. Повторный запуск модели здесь терял начало команды.
+    auto prepare_wake_audio = [&](VoicePcm& pcm, uint64_t captured) {
+        if (!bind_caller) return;
+        if (!neural_available) { filter_buffered_audio(pcm); return; }
+        const auto lag = captured >= verified_until ? captured - verified_until : 0;
+        const size_t start = pcm.size() - std::min<uint64_t>(lag, pcm.size());
+        VoicePcm passed = voice;
+        for (size_t i = start; i < pcm.size(); i += 320) {
+            const auto n = std::min<size_t>(320,pcm.size()-i);
+            double energy = 0;
+            for (size_t k=i;k<i+n;++k) energy += static_cast<double>(pcm[k])*pcm[k];
+            const bool loud = std::sqrt(energy/n) >= dialogue_activity_threshold(last_noise_rms_);
+            auto confirmed = neural_.feed(pcm.data()+i,n,loud,false,false);
+            passed.insert(passed.end(),confirmed.begin(),confirmed.end());
+        }
+        pcm.swap(passed);
+    };
     if (interrupted_session != 0) {
         const bool playback = cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active();
         const bool reply_tail = allow_voice_reply_tail(!is_active(), playback, c.wake_interrupt_enabled(), session_abort_.load());
         if (!c.wake_interrupt_enabled() || session_seq_.load() != interrupted_session || (!is_active() && !reply_tail) ||
             mic_muted_.load() || remote_turn_.load()) return false;
         // Отказ не прерывает речь, не сбрасывает предыдущую очередь и не меняет эталон.
-        if (bind_caller) {
+        if (!caller_bound_ && !keys.empty() && is_active()) return false;
+        if (neural_available) {
+            if (caller_bound_ && !neural_.matches_key(wake_key)) return false;
+            if (!caller_bound_) caller_bound_ = neural_.start(wake_key, keys, recognized);
+            if (!caller_bound_) return false;
+        } else if (bind_caller) {
             std::lock_guard<std::mutex> lk(caller_mu_);
             if (caller_bound_) {
                 if (!caller_voice_.matches(voice.data(), voice.size(), last_noise_rms_.load(), true).matched) return false;
@@ -1898,8 +1869,10 @@ bool AssistantManager::start_session_internal(TriggerSource src,
                 last_voice_ms_.store(steady_now_ms());
                 last_speech_ms_.store(last_voice_ms_.load());
                 std::vector<int16_t> pending_name;
+                uint64_t captured = 0;
                 {
                     std::lock_guard<std::mutex> plk(pre_mu_);
+                    captured = pre_end_sample_;
                     if (!pre_ring_.empty()) {
                         const size_t take = std::min(pre_count_,
                             wake_preroll_samples(c.pre_roll_ms, pre_end_sample_, detected_end));
@@ -1909,7 +1882,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
                     }
                     pre_head_ = pre_count_ = 0;
                 }
-                if (bind_caller) filter_buffered_audio(pending_name);
+                prepare_wake_audio(pending_name,captured);
                 if (mic_muted_ || session_abort_ || !running_ || (bind_caller && !caller_bound_)) {
                     name_interrupt_pending_.store(false);
                     return false;
@@ -1936,7 +1909,10 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     if (!running_.load()) return false;
     const auto replay_context = announcement ? std::vector<ContextTurn>() : snapshot_context();
     preserve_dialogue_on_exit_.store(false);
-    if (bind_caller && (!interrupted_session || !caller_bound_)) {
+    if (neural_available && (!interrupted_session || !caller_bound_)) {
+        caller_bound_ = neural_.start(wake_key, keys, recognized);
+        if (!caller_bound_) return false;
+    } else if (bind_caller && (!interrupted_session || !caller_bound_)) {
         std::lock_guard<std::mutex> lk(caller_mu_);
         const bool enrolled = !mic_muted_ && caller_voice_.enroll(voice.data(), voice.size(), last_noise_rms_.load()).ok;
         caller_bound_.store(enrolled);
@@ -1944,6 +1920,26 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     } else if (!bind_caller) {
         reset_caller();
     }
+    const auto previous_listener = dialog_listener();
+    const bool selected_child = c.child_profile;
+    if (!keys.empty()) {
+        const auto selected = interrupted_session && !previous_listener.empty() ? previous_listener :
+            (recognized.empty() ? std::string("Общий") : recognized);
+        if (!cb_.resolve_listener || !cb_.resolve_listener(selected, c)) { reset_caller(); return false; }
+        // Повторное подключение Gemini с чужой историей недопустимо.
+        std::lock_guard<std::mutex> guard(resumption_mu_);
+        resume_handle_.clear(); resume_handle_ms_ = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(listener_mu_);
+        dialog_listener_ = c.listener;
+    }
+    topics_.configure(c.listener, c.topic_memory_enabled);
+    SpeakerClassifier wake_speaker;
+    if (!voice.empty()) wake_speaker.observe(voice.data(), voice.size(), last_noise_rms_, steady_now_ms());
+    child_restricted_ = (interrupted_session && child_restricted_) || c.child_profile ||
+        (selected_child && recognized.empty()) || likely_child(wake_speaker.snapshot());
+    { std::lock_guard<std::mutex> lock(speaker_mu_); dialog_speaker_.reset(); }
     cur_hold_id_.store(0);
     name_interrupt_pending_.store(false);
     // Preserve the name+stop target across the provider-independent restart
@@ -1954,7 +1950,6 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     if (interrupted_session != 0) wake_suppress_until_ms_.store(0);
     {
         std::lock_guard<std::mutex> blk(barge_mu_);
-        barge_in_.reset();
         smart_barge_vad_.reset_state();
     }
     // Speech heard before this session (wake phrase, talking while a prompt was typed) is
@@ -2001,8 +1996,10 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     // Prepare initial audio queue
     {
         std::vector<int16_t> snap_pre;
+        uint64_t captured = 0;
         if (src == TriggerSource::WakeWord) {
             std::lock_guard<std::mutex> plk(pre_mu_);
+            captured = pre_end_sample_;
             if (recovered && (mic_muted_ || pre_count_ == 0)) {
                 session_abort_.store(true);
                 reset_caller();
@@ -2039,7 +2036,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
             pre_count_ = 0;
         }
 
-        if (bind_caller) filter_buffered_audio(snap_pre);
+        prepare_wake_audio(snap_pre,captured);
         if ((bind_caller && !caller_bound_) || (src != TriggerSource::Text && mic_muted_)) {
             reset_caller();
             session_abort_.store(true);
@@ -2088,6 +2085,7 @@ void AssistantManager::set_state(AssistantState st) {
     if (prev == st) return;
 
     if (caller_bound_ && (st == AssistantState::Thinking || st == AssistantState::Speaking)) {
+        neural_.reset_segment();
         std::lock_guard<std::mutex> lock(caller_mu_);
         caller_voice_.reset_segment();
     }
@@ -2295,6 +2293,8 @@ std::string AssistantManager::build_session_prompt(const AssistantConfig& c, Ses
         sys_text += "\n\nХАРАКТЕР ПЕРСОНАЖА:\n" + profile.system_prompt + "\n";
         if (!profile.human_speech) sys_text += "Говори кратко и по делу, без лишних эмоций.\n";
     }
+    if (child_restricted_ && style == SessionStyle::Normal)
+        sys_text += "\nПри отказе плеера из-за возрастной маркировки или отсутствия детского фильтра не запускай запись повторно и не обходи запрет другим инструментом. Предложи выбрать другую музыку.\n";
     switch (style) {
         case SessionStyle::Alert:
             sys_text += "\n\nЭКСТРЕННОЕ ОПОВЕЩЕНИЕ. Произнеси текст оповещения дословно. Никаких шуток, комментариев, вопросов и инструментов. Одна короткая фраза.\n";
@@ -2763,6 +2763,15 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 } else if (intent.kind==Kind::Media) {
                     if (uses_internet(intent.media.command) && !gemini && cfg.routing!="cloud" && !oauth_route)
                         answer="Эта команда требует интернета.";
+                    else if (child_restricted_ && (intent.media.command == QuickCommand::Next ||
+                             intent.media.command == QuickCommand::Previous || intent.media.command == QuickCommand::Play)) {
+                        auto args = json::Value::make_obj();
+                        args["action"] = json::Value::make_str(intent.media.command == QuickCommand::Next ? "next" :
+                            intent.media.command == QuickCommand::Previous ? "prev" : "play");
+                        const auto result = cb_.execute_tool ? cb_.execute_tool("music_control", args, &session_abort_) : json::Value{};
+                        if (result.get("ok") && result.get("ok")->as_bool()) return true;
+                        answer = result.get("error") ? result.get("error")->as_str() : "Не удалось проверить возрастную маркировку";
+                    }
                     else if (cb_.quick_command) { cb_.quick_command(intent.media); answer="Готово"; }
                 } else if (intent.kind==Kind::Invalid) answer=intent.text;
                 else if (intent.kind!=Kind::Unknown && cb_.local_command) {
@@ -2878,6 +2887,10 @@ void AssistantManager::session_worker(uint64_t sid,
     if (!preserve_dialogue_on_exit_.load()) {
         reset_caller();
         topics_.end();
+        child_restricted_ = false;
+        { std::lock_guard<std::mutex> lock(listener_mu_); dialog_listener_.clear(); }
+        std::lock_guard<std::mutex> lock(cfg_mu_);
+        topics_.configure(cfg_.listener, cfg_.topic_memory_enabled);
     }
 }
 
@@ -2911,6 +2924,8 @@ std::string AssistantManager::build_warm_gemini_key(const AssistantConfig& c,
     add(c.voice_name);
     add(c.name);
     add(c.system_prompt);
+    add(c.listener);
+    for (const auto& note : c.memory_notes) add(note);
     add(c.agent_mode ? "1" : "0");
     add(c.agent_orchestrator ? "1" : "0");
     add(c.agent_model);
@@ -4232,10 +4247,8 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                     wake_input_phase_.store(false);
                     cur_hold_id_.store(++hold_seq_);
                     {
-                        // Новый ответ начинает воспроизводиться: перевзводим защёлку перебивания
-                        // и состояние Silero VAD, чтобы прежний latch не пережил акустический хвост.
+                        // Новый ответ не должен наследовать накопленную вероятность речи.
                         std::lock_guard<std::mutex> blk(barge_mu_);
-                        barge_in_.reset();
                         smart_barge_vad_.reset_state();
                     }
                 }
@@ -4847,7 +4860,6 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                                 // A new response is about to play: re-arm the barge-in gate (the
                                 // latch from the previous reply must not survive the tail).
                                 std::lock_guard<std::mutex> blk(barge_mu_);
-                                barge_in_.reset();
                                 smart_barge_vad_.reset_state();
                             }
                         }
@@ -5988,7 +6000,8 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                 if (src != TriggerSource::Remote && !remote_turn_.load()) {
                     const int64_t now_ms = steady_now_ms();
                     const int64_t activity_ms = last_voice_ms_.load();
-                    if (should_send_audio_stream_end(audio_sent_since_end,
+                    const bool verifying_continuation = neural_.pending() && now_ms - activity_ms < 1250;
+                    if (!verifying_continuation && should_send_audio_stream_end(audio_sent_since_end,
                                                      state_.load() == AssistantState::Listening,
                                                      speaking_now,
                                                      activity_ms,
@@ -6166,7 +6179,6 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                     listen_unconfirmed_since = now;
                     {
                         std::lock_guard<std::mutex> blk(barge_mu_);
-                        barge_in_.reset();
                         smart_barge_vad_.reset_state();
                     }
                     {
@@ -6179,8 +6191,7 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                         if (!pending_full_.active && !name_interrupt_pending_.load() && full_protected_epoch_.load() == 0) {
                             tx_pcm_.clear();
                             const auto at = steady_now_ms();
-                            const bool speech_barge_enabled = cfg_snap.full_voice_barge_in() ||
-                                (cfg_snap.smart_voice_barge_in() && smart_vad_ready_.load(std::memory_order_acquire));
+                            const bool speech_barge_enabled = neural_.active();
                             if ((!openai || turn_closed_ms == 0) && !speech_barge_enabled &&
                                 cfg_snap.follow_up_sec > 0 && !mic_muted_ && !session_abort_ &&
                                 !remote_turn_ && session_seq_.load() == sid &&
@@ -6312,9 +6323,11 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                 std::lock_guard<std::mutex> lk(cfg_mu_);
                 if (!cfg_.enabled || cfg_.mode != cfg_snap.mode ||
                     (!openai_oauth_realtime && active_api_key(cfg_).empty()) ||
-                    ((!openai || openai_oauth_realtime) && (cfg_.routing != cfg_snap.routing || cfg_.listener != cfg_snap.listener))) break;
+                    ((!openai || openai_oauth_realtime) && cfg_.routing != cfg_snap.routing)) break;
                 cfg_snap = cfg_;
             }
+            const auto listener = dialog_listener();
+            if (!listener.empty() && cb_.resolve_listener && !cb_.resolve_listener(listener, cfg_snap)) break;
             cfg_snap = apply_session_profile(cfg_snap, announcement, style);
             if (!remint_oauth_realtime()) break;
             AssistantProfile prof;
@@ -6548,10 +6561,18 @@ json::Value AssistantManager::get_status_json() {
         const auto stats = caller_voice_.stats();
         auto& caller = obj["callerVoice"] = Value::make_obj();
         caller["enabled"] = Value::make_bool(c.caller_voice_lock);
-        caller["locked"] = Value::make_bool(caller_bound_.load() && caller_voice_.locked());
-        caller["rejected"] = Value::make_int(static_cast<int64_t>(stats.segments_rejected + stats.repeat_matches_rejected));
+        caller["locked"] = Value::make_bool(caller_bound_.load() && (neural_.active() || caller_voice_.locked()));
+        caller["rejected"] = Value::make_int(static_cast<int64_t>(stats.segments_rejected + stats.repeat_matches_rejected + neural_.rejected()));
         caller["enrollFailed"] = Value::make_int(static_cast<int64_t>(stats.enroll_failed));
     }
+    auto& profiles = obj["voiceProfiles"] = Value::make_obj();
+    profiles["modelReady"] = Value::make_bool(speaker_model_.ready());
+    profiles["naturalReady"] = Value::make_bool(c.caller_voice_lock && speaker_model_.ready() && smart_vad_ready_ && last_vqe_input_);
+    profiles["samples"] = Value::make_int(enrollment_.samples(c.listener));
+    profiles["recording"] = Value::make_bool(enrollment_.recording());
+    profiles["childRestricted"] = Value::make_bool(is_active() && child_restricted_);
+    const auto listener = dialog_listener();
+    profiles["recognized"] = Value::make_str(is_active() && neural_.active() && listener != "Общий" ? listener : "");
     Value ww = wake_word_.get_status_json();
     obj["preservedFollowUps"] = Value::make_int(static_cast<int64_t>(preserved_followups_.load()));
     obj["lastFollowUpPrefixMs"] = Value::make_int(last_followup_prefix_ms_.load());

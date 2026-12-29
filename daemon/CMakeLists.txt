@@ -90,6 +90,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/assistant/giga_am_asr.cpp
         src/assistant/silero_barge_vad.cpp
         src/assistant/caller_voice.cpp
+        src/assistant/neural_speaker.cpp
         src/assistant/topic_memory.cpp
         src/assistant/wake_word.cpp
         src/assistant/dictation_manager.cpp
@@ -655,9 +656,11 @@ if(OPENSTATION_BUILD_TESTS)
 
         # Менеджер и протокол настоящие, вместо сетевого транспорта — сценарии с синтетическим PCM.
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT OPENSTATION_PLATFORM_MIDI)
+            openstation_add_test(neural_speaker_test tests/neural_speaker_test.cpp src/assistant/neural_speaker.cpp)
+            target_link_libraries(neural_speaker_test PRIVATE mbedcrypto Threads::Threads ${CMAKE_DL_LIBS})
             openstation_add_test(chatgpt_manager_test tests/chatgpt_manager_probe.cpp
                 src/assistant/assistant_manager.cpp src/assistant/assistant_catalog.cpp
-                src/assistant/caller_voice.cpp src/assistant/topic_memory.cpp
+                src/assistant/caller_voice.cpp src/assistant/neural_speaker.cpp src/assistant/topic_memory.cpp
                 src/assistant/chatgpt_standby.cpp src/assistant/openai_live.cpp src/assistant/openai_realtime.cpp
                 src/assistant/gemini_live_parser.cpp src/assistant/wake_word.cpp src/assistant/giga_am_asr.cpp
                 src/assistant/giga_ezh_spotter.cpp src/assistant/silero_barge_vad.cpp src/assistant/offline_asr.cpp src/assistant/agent_runner.cpp

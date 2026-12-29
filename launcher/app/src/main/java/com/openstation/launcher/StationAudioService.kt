@@ -1450,11 +1450,19 @@ class StationAudioService : Service() {
 
     private fun handleYmRpc(req: JSONObject, socket: DatagramSocket, address: InetAddress, port: Int) {
         if (!address.isLoopbackAddress) return
+        val action = req.optString("action", "").trim().lowercase()
+        val child = if (action == "child_play") musicPlayer.newChildRequest() else null
         try {
             ymRpcExecutor.execute {
                 val respBytes = try {
-                    val action = req.optString("action", "").trim().lowercase()
                     val result: JSONObject = when (action) {
+                        "child_play" -> {
+                            val response = musicPlayer.playChild(req, checkNotNull(child))
+                            if (response.optBoolean("ok") && req.optBoolean("openUi", false)) {
+                                openYandexMusicActivity(if (req.optString("operation") == "play_my_wave") "wave" else "search")
+                            }
+                            response
+                        }
                         "fkcensor" -> musicPlayer.fkCommand(req.optString("op", "status"))
                         "search" -> {
                             val q = req.optString("query", "")

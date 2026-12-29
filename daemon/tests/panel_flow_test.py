@@ -808,13 +808,14 @@ def hdmi_modes(browser):
     print("OK HDMI reconnect, refresh, explicit mode, exact 4:2:0, fallback and unplug")
 
 
-# Проверяет режимы и чувствительность умного перебивания на узком и широком экранах,
-# включая сохранение в /api/config, перезагрузку, телеметрию VAD и отсутствие переполнения.
-def smart_barge_in(browser):
+# Проверяет три режима, фактическое состояние сравнения голоса и переход со старых настроек.
+def voice_barge_in(browser):
     for w, h in [(320, 568), (1280, 800)]:
         ui = Panel(browser, w, h)
         cfg = ui.status["config"]["assistant"]
-        cfg.update(enabled=True, wakeWordEnabled=True)
+        cfg.update(enabled=True, wakeWordEnabled=True, voiceBargeInMode="smart", callerVoiceLock=True)
+        profiles = dict(modelReady=False, naturalReady=False, registered=[], recording=False, samples=0)
+        ui.status["assistant"]["voiceProfiles"] = profiles
         p = ui.page
         p.reload()
         p.locator("#quickMenu summary").click()
@@ -827,73 +828,201 @@ def smart_barge_in(browser):
         )
         details_summary.click()
         mode = p.locator("#astVoiceBargeIn")
-        sens = p.locator("#astVoiceBargeInSens")
-        sens_row = p.locator("#astVoiceBargeInSensRow")
         hint = p.locator("#astVoiceBargeInHint")
-        sens_hint = p.locator("#astVoiceBargeInSensHint")
         assert mode.is_visible() and mode.input_value() == "name"
-        assert mode.locator("option:checked").inner_text() == "Только по имени"
-        assert sens_row.is_hidden()
+        assert mode.locator("option").all_text_contents() == ["Только по имени", "Естественный диалог", "Выключено"]
+        assert not p.locator("#astVoiceBargeInSens").count()
         assert "назовите имя ассистента" in hint.inner_text() and "отдельное «стоп»" in hint.inner_text()
         assert not ui.writes("config")
 
-        with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
-            mode.select_option("smart")
-        sens_row.wait_for()
-        assert sens.is_visible() and sens.input_value() == "medium"
-        assert "Silero VAD" in hint.inner_text()
-        assert "Сбалансированная защита" in sens_hint.inner_text() and "Речь из ТВ" in sens_hint.inner_text()
-        assert ui.writes("config")[-1]["assistant"]["voiceBargeInMode"] == "smart"
-        assert ui.writes("config")[-1]["assistant"]["voiceBargeInSensitivity"] == "medium"
-        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
-
-        for value, expected in [("low", "Строгий фильтр"), ("high", "Быстрый отклик")]:
-            with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
-                sens.select_option(value)
-            assert ui.writes("config")[-1]["assistant"]["voiceBargeInMode"] == "smart"
-            assert ui.writes("config")[-1]["assistant"]["voiceBargeInSensitivity"] == value
-            sens_text = sens_hint.inner_text()
-            assert expected in sens_text and "Речь из ТВ" in sens_text
-
+        with p.expect_response("**/api/config"):
+            mode.select_option("natural")
+        assert ui.writes("config")[-1]["assistant"]["voiceBargeInMode"] == "natural"
+        assert "voiceBargeInSensitivity" not in ui.writes("config")[-1]["assistant"]
+        assert "Только по имени" in hint.inner_text() and "WeSpeaker" in hint.inner_text()
         assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
         p.reload()
         ui.navigate("alice")
         details_summary.click()
-        assert mode.input_value() == "smart"
-        assert sens_row.is_visible() and sens.input_value() == "high"
-        assert "Быстрый отклик" in sens_hint.inner_text() and "Речь из ТВ" in sens_hint.inner_text()
-        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
-
-        ui.status["assistant"]["smartBargeIn"] = {
-            "vadReady": False, "sensitivity": "high", "triggered": 0, "noiseRejected": 0
-        }
+        assert mode.input_value() == "natural"
+        profiles.update(modelReady=True, naturalReady=True)
         p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
-        p.wait_for_function("() => astVoiceBargeInHint.textContent.includes('детектор речи недоступен')")
-        assert "активны только команды остановки" in hint.inner_text()
-        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
-
-        ui.status["assistant"]["smartBargeIn"]["vadReady"] = True
-        p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
-        p.wait_for_function("() => !astVoiceBargeInHint.textContent.includes('детектор речи недоступен')")
-        assert "Silero VAD" in hint.inner_text()
-
-        for next_mode in ("commands", "full", "off", "name"):
-            if mode.input_value() != "smart":
-                with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
-                    mode.select_option("smart")
-                sens_row.wait_for()
-            with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+        assert "Только по имени" not in hint.inner_text() and "голос позвавшего" in hint.inner_text()
+        p.locator("#astCallerVoiceLock").uncheck()
+        hint.filter(has_text="Включите «Отвечать только позвавшему»").wait_for()
+        assert "Только по имени" in hint.inner_text() and mode.input_value() == "natural"
+        for next_mode in ("off", "name"):
+            with p.expect_response("**/api/config"):
                 mode.select_option(next_mode)
-            sens_row.wait_for(state="hidden")
             assert ui.writes("config")[-1]["assistant"]["voiceBargeInMode"] == next_mode
-
-        p.reload()
-        ui.navigate("alice")
-        details_summary.click()
-        assert mode.input_value() == "name" and sens_row.is_hidden()
         assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
         ui.close()
-        print("OK smart barge-in mode, sensitivity, reload, VAD telemetry and layout", w, h)
+        print("OK три режима перебивания и готовность естественного диалога", w, h)
+
+
+# Имитирует только команды станции: запрос браузерного микрофона — ошибка теста.
+def voice_profiles(browser):
+    for w, h in [(320, 568), (1280, 800)]:
+        ui = Panel(browser, w, h)
+        p = ui.page
+        cfg = ui.status["config"]["assistant"]
+        cfg.update(listener="Общий", listeners=["Общий", "Вера"], memoryNotes=["Заметка"])
+        profiles = dict(modelReady=False, registered=[], recognized="", recording=False, samples=0, naturalReady=False)
+        ui.status["assistant"]["voiceProfiles"] = profiles
+        calls, pending = [], []
+        reply = "ok"
+        p.add_init_script('''window.micAttempts = 0;
+            Object.defineProperty(navigator, "mediaDevices", {value: {getUserMedia() {
+              window.micAttempts++; throw new Error("Микрофон браузера не нужен");
+            }}});''')
+
+        # Статус станции и настройка профиля могут меняться независимо от текущего диалога.
+        def telemetry():
+            p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
+
+        # Отложенный ответ позволяет проверить параллельную отмену и защиту от повторного клика.
+        def voice_api(route):
+            body = route.request.post_data_json
+            calls.append(body)
+            assert route.request.method == "POST" and body["current"] == "Вера"
+            if body["action"] == "sample":
+                if reply == "pending":
+                    pending.append(route)
+                    return
+                if reply == "conflict":
+                    cfg["listener"] = "Общий"
+                    return route.fulfill(status=409, json={"ok": False, "error": "Профиль изменился"})
+                if reply == "quiet":
+                    return route.fulfill(status=400, json={"ok": False, "error": "Говорите громче"})
+                assert body == dict(current="Вера", action="sample", consent=True, step=profiles["samples"])
+                samples = body["step"] + 1
+                if samples == 3:
+                    profiles["registered"] = ["Вера"]
+                profiles["samples"] = samples % 3
+                return route.fulfill(json={"ok": True, "samples": samples, "registered": samples == 3})
+            assert body["action"] in ("cancel", "delete")
+            if body["action"] == "delete":
+                profiles["registered"] = []
+            profiles.update(samples=0, recording=False)
+            return route.fulfill(json={"ok": True})
+
+        p.route("**/api/assistant/voice-profile", voice_api)
+        p.reload()
+        ui.navigate("alice")
+        p.locator("#tab-alice .settings-fold > summary").filter(has_text="Семейные профили").click()
+        enroll, unlink = p.locator("#voiceEnroll"), p.locator("#voiceUnlink")
+        dialog = p.locator("#voiceProfileDialog")
+        consent = dialog.get_by_role("checkbox", name="Соглашаюсь на запись", exact=False)
+        submit, cancel = p.locator("#voiceProfileSubmit"), p.locator("#voiceProfileCancel")
+        status = p.locator("#voiceProfileStatus")
+        assert enroll.is_disabled() and unlink.is_hidden()
+        assert "scripts/prepare_speaker_model.py" in p.locator("#voiceModelHint").inner_text()
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
+        cfg["listener"] = "Вера"
+        telemetry()
+        assert enroll.is_disabled()
+        profiles["modelReady"] = True
+        telemetry()
+        enroll.click()
+        assert submit.is_disabled() and not consent.is_checked() and not calls
+        assert "Микрофон станции" in dialog.inner_text() and "без аудио" in dialog.inner_text()
+        assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+        consent.check()
+        phrases = set()
+        for step in range(3):
+            phrases.add(p.locator("#voiceSamplePhrase").inner_text())
+            if step == 1:
+                reply = "quiet"
+                submit.click()
+                dialog.get_by_role("alert").filter(has_text="Говорите громче").wait_for()
+                assert submit.is_enabled() and profiles["samples"] == 1
+                reply = "ok"
+            count = len(calls)
+            submit.evaluate("e => { e.click(); e.click(); }")
+            if step < 2:
+                submit.filter(has_text=f"Записать образец {step + 2}").wait_for()
+            else:
+                dialog.wait_for(state="hidden")
+            assert len(calls) == count + 1 and calls[-1] == dict(current="Вера", action="sample", consent=True, step=step)
+        assert len(phrases) == 3 and profiles["registered"] == ["Вера"]
+        unlink.wait_for()
+        profiles.update(recognized="Вера", samples=1)
+        telemetry()
+        assert "распознан профиль «Вера»" in status.inner_text() and unlink.is_disabled()
+        enroll.click()
+        assert "Прежняя привязка сохранится" in dialog.inner_text()
+        assert not consent.is_checked() and "образец 2" in submit.inner_text()
+        consent.check()
+        reply = "pending"
+        with p.expect_request("**/api/assistant/voice-profile"):
+            submit.click()
+        assert submit.is_disabled() and cancel.is_enabled()
+        cancel.click()
+        dialog.wait_for(state="hidden")
+        assert calls[-1] == dict(current="Вера", action="cancel") and profiles["registered"] == ["Вера"]
+        pending.pop().fulfill(json={"ok": True, "samples": 2, "registered": False})
+        profiles["recognized"] = ""
+        telemetry()
+        assert "распознан профиль" not in status.inner_text()
+        enroll.click()
+        assert not consent.is_checked() and "образец 1" in submit.inner_text()
+        consent.check()
+        reply = "conflict"
+        submit.click()
+        dialog.wait_for(state="hidden")
+        p.wait_for_function("() => listenerPick.value === 'Общий' && voiceEnroll.disabled")
+        assert profiles["registered"] == ["Вера"] and unlink.is_hidden()
+        cfg["listener"] = "Вера"
+        telemetry()
+        unlink.click()
+        assert "Профиль, заметки и память по темам останутся" in dialog.inner_text()
+        assert cancel.evaluate("e => e === document.activeElement")
+        p.keyboard.press("Escape")
+        assert unlink.evaluate("e => e === document.activeElement") and calls[-1]["action"] != "delete"
+        unlink.click()
+        submit.click()
+        unlink.wait_for(state="hidden")
+        assert calls[-1] == dict(current="Вера", action="delete")
+        assert cfg["memoryNotes"] == ["Заметка"] and not ui.writes("config") and not p.evaluate("micAttempts")
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
+        ui.close()
+        print("OK привязка голоса на станции, отмена, конфликт и удаление", w, h)
+
+
+# Отметка принадлежит выбранному профилю, а ограничение в разговоре не меняет отметку.
+def child_profiles(browser):
+    ui = Panel(browser, 320, 568)
+    p = ui.page
+    cfg = ui.status["config"]["assistant"]
+    cfg.update(listener="Общий", listeners=["Общий", "Вера"])
+    ui.status["assistant"]["voiceProfiles"] = {"childRestricted": True}
+    p.reload()
+    ui.navigate("alice")
+    p.locator("#tab-alice .settings-fold > summary").filter(has_text="Семейные профили").click()
+    child = p.get_by_role("checkbox", name="Детский профиль")
+    assert not child.is_checked() and "18+" in p.locator("#astChildProfileStatus").inner_text()
+    assert "Explicit" in p.locator("#astChildProfileHint").inner_text()
+    with p.expect_response("**/api/config"):
+        child.check()
+    assert ui.writes("config") == [{"assistant": {"listener": "Общий", "childProfile": True}}]
+    p.wait_for_function("() => !astChildProfile.disabled")
+    cfg.update(listener="Вера", childProfile=False)
+    ui.status["assistant"]["voiceProfiles"]["childRestricted"] = False
+    p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
+    assert not child.is_checked() and not p.locator("#astChildProfileStatus").text_content()
+
+    # Имитируем смену профиля в другой панели до подтверждения записи.
+    def conflict(route):
+        assert route.request.post_data_json == {"assistant": {"listener": "Вера", "childProfile": True}}
+        cfg.update(listener="Общий", childProfile=False)
+        route.fulfill(status=409, json={"ok": False, "error": "Профиль изменился"})
+
+    p.route("**/api/config", conflict, times=1)
+    child.press("Space")
+    p.wait_for_function("() => listenerPick.value === 'Общий' && !astChildProfile.checked && astChildProfileRetry.hidden")
+    assert len(ui.writes("config")) == 1 and p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    ui.close()
+    print("OK детский профиль, ограничение на время разговора и смена профиля")
 
 
 # Проверяет независимые настройки, защиту несохранённого выбора и очистку тем без записи заметок.
@@ -1018,7 +1147,9 @@ def main():
             yandex_devices(browser)
             ring_and_volume(browser)
             hdmi_modes(browser)
-            smart_barge_in(browser)
+            voice_barge_in(browser)
+            voice_profiles(browser)
+            child_profiles(browser)
             dialog_options(browser)
         finally:
             browser.close()

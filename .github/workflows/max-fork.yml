@@ -51,10 +51,11 @@ jobs:
         run: |
           python3 -m unittest discover -s daemon/tests -p 'ota_*_test.py'
           python3 -m unittest discover -s scripts/tests -p 'test_max_fork.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_speaker_model.py'
           node --test daemon/tests/*_test.js daemon/tests/*_test.cjs
           cmake -S daemon -B "$RUNNER_TEMP/host" -DOPENSTATION_BUILD_TESTS=ON -DOPENSTATION_ENABLE_SANITIZERS=ON
           tests=(ota_health_test golden_setup remote_keys_test openai_realtime_test openai_live_test assistant_personality_config_test chatgpt_startup_test chatgpt_standby_test chatgpt_oauth_test http_connect_timeout_test live_turn_policy_test barge_onset_buffer_test smart_barge_vad_test)
-          tests+=(home_device_routes_test wake_interrupt_policy_test caller_voice_test topic_memory_test topic_session_test chatgpt_manager_test stability_test)
+          tests+=(home_device_routes_test wake_interrupt_policy_test caller_voice_test neural_speaker_test topic_memory_test topic_session_test chatgpt_manager_test stability_test)
           cmake --build "$RUNNER_TEMP/host" -j"$(nproc)" --target "${tests[@]}"
           ctest --test-dir "$RUNNER_TEMP/host" --output-on-failure --no-tests=error -R "^($(IFS='|'; echo "${tests[*]}"))$"
       - name: Собрать кандидата для Max (arm64, API 28)

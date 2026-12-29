@@ -113,12 +113,12 @@ int main() {
     probe["provider"] = Value::make_str("chatgpt_oauth");
     assert(!openai_live::probe_confirmed(probe));
 
-    for (const auto* mode : {"off", "name", "commands", "full", "smart"}) {
+    for (const auto* mode : {"off", "name", "natural", "commands", "full", "smart"}) {
         cfg.voice_barge_in_mode = mode;
         assert(openai_live::allow_input(cfg, false, false, false));
         assert(!openai_live::allow_input(cfg, true, false, false));
         assert(!openai_live::allow_input(cfg, true, true, true));
-        assert(openai_live::allow_input(cfg, true, true, false) == cfg.full_voice_barge_in());
+        assert(!openai_live::allow_input(cfg, true, true, false));
         assert(openai_live::allow_input(cfg, true, true, false, true) == cfg.speech_voice_barge_in());
         assert(!openai_live::allow_input(cfg, true, false, false, true));
         assert(!openai_live::allow_input(cfg, true, true, true, true));
@@ -126,9 +126,13 @@ int main() {
     cfg.voice_barge_in_mode = "name";
     cfg.echo_guard = false;
     assert(!openai_live::allow_input(cfg, true, true, false, true));
-    cfg.voice_barge_in_mode = "smart";
+    cfg.voice_barge_in_mode = "natural";
     cfg.echo_guard = false;
-    assert(openai_live::allow_input(cfg, true, true, true, true));
+    assert(!openai_live::allow_input(cfg, true, true, true, true));
+    assert(openai_live::allow_input(cfg, true, true, false, true));
+    cfg.caller_voice_lock = false;
+    assert(!openai_live::allow_input(cfg, true, true, false, true));
+    cfg.caller_voice_lock = true;
     assert(!openai_live::allow_input(cfg, true, true, true, false));
     cfg.echo_guard = true;
     cfg.voice_barge_in_mode = "full";

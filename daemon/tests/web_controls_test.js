@@ -399,119 +399,81 @@ test("assistant controls show the effective persona settings for each provider",
 // Запускаем обработчики формы и синхронизацию с телеметрией в одном контексте.
 function voiceBargeInControls() {
   const document = {activeElement: null}, saves = [];
-  const select = value => ({value, addEventListener(event, callback) { this[event] = callback; }});
-  const nodes = {
-    astVoiceBargeIn: select("name"), astVoiceBargeInHint: {}, astVoiceBargeInSensRow: {},
-    astVoiceBargeInSens: select("medium"), astVoiceBargeInSensHint: {}
-  };
+  const mode = {value: "name", addEventListener(event, callback) { this[event] = callback; }};
+  const nodes = {astVoiceBargeIn: mode, astVoiceBargeInHint: {}};
   const sync = vm.runInNewContext(fragment("app.js", "function syncVoiceBargeIn(", "function describeDelivery(") +
     "\nsyncVoiceBargeIn", {
       $: id => nodes[id], document, canSyncAssistantChoice: () => !saves.length,
       scheduleConfigPush: section => saves.push(section)
     });
-  return {sync, saves, document, mode: nodes.astVoiceBargeIn, hint: nodes.astVoiceBargeInHint,
-    row: nodes.astVoiceBargeInSensRow, sens: nodes.astVoiceBargeInSens, sensHint: nodes.astVoiceBargeInSensHint};
+  return {sync, saves, document, mode, hint: nodes.astVoiceBargeInHint};
 }
 
-test("Перебивание: в лаунчере и веб-панели доступны те же режимы и по умолчанию выбран вызов по имени", () => {
+test("Перебивание: в лаунчере и панели ровно три одинаковых режима, по умолчанию — только по имени", () => {
   const web = fragment("index.html", '<select id="astVoiceBargeIn"', "</select>");
   const kt = "../../launcher/app/src/main/java/com/openstation/launcher/MainActivity.kt";
   const modes = fragment(kt, "val bargeModes = listOf(", ")");
   const labels = fragment(kt, "val bargeLabels = arrayOf(", ")");
+  const expected = ["name", "natural", "off"];
   assert.match(web, /value="name" selected>Только по имени</);
-  assert.match(modes, /listOf\("name"/);
-  assert.match(labels, /arrayOf\("Только по имени"/);
-  assert.deepEqual([...modes.matchAll(/"(\w+)"/g)].map(m => m[1]).sort(),
-    [...web.matchAll(/value="(\w+)"/g)].map(m => m[1]).sort());
+  assert.deepEqual([...modes.matchAll(/"(\w+)"/g)].map(m => m[1]), expected);
+  assert.deepEqual([...web.matchAll(/value="(\w+)"/g)].map(m => m[1]), expected);
+  assert.deepEqual([...labels.matchAll(/"([^"]+)"/g)].map(m => m[1]),
+    [...web.matchAll(/>([^<]+)<\/option>/g)].map(m => m[1]));
 });
 
-test("Перебивание: чувствительность доступна только в умном режиме, у каждого режима своя подсказка", () => {
-  const {sync, mode, hint, row, sens, sensHint, saves} = voiceBargeInControls();
-  assert.equal(row.hidden, true);
-  for (const [value, expected] of Object.entries({
-    name: /назовите имя ассистента.*Шум.*разговор.*«стоп».*не прерывают.*другой режим/,
-    smart: /Silero VAD.*сохранением начала фразы.*Бытовые шумы.*«стоп», «замолчи», «хватит»/,
-    full: /обнаружении речи.*Риск остановки из-за эха/,
-    commands: /имя ассистента.*«стоп», «замолчи», «хватит»/,
-    off: /Голосовые прерывания отключены, включая команды остановки/
-  })) {
-    sync({voiceBargeInMode: value});
-    assert.equal(mode.value, value);
-    assert.match(hint.textContent, expected);
-    assert.equal(row.hidden, value !== "smart");
-  }
-  mode.value = "smart";
-  mode.change();
-  assert.equal(row.hidden, false);
-  for (const [value, expected] of Object.entries({
-    low: /Строгий фильтр для шумной комнаты/, medium: /Сбалансированная защита от бытовых шумов/,
-    high: /Быстрый отклик на короткие и тихие реплики/
-  })) {
-    sens.value = value;
-    sens.change();
-    assert.match(sensHint.textContent, expected);
-    assert.match(sensHint.textContent, /Речь из ТВ может распознаваться как голос/);
-  }
-  assert.deepEqual(saves, ["assistant", "assistant", "assistant", "assistant"]);
+test("Естественный диалог: нужны распознавание речи, модель и включённая проверка голоса", () => {
+  const {sync, mode, hint} = voiceBargeInControls();
+  const cfg = {voiceBargeInMode: "natural", callerVoiceLock: true};
+  const ready = {modelReady: true, naturalReady: true};
+  sync(cfg, ready);
+  assert.equal(mode.value, "natural");
+  assert.match(hint.textContent, /распознает речь.*подтвердит голос позвавшего/);
+  assert.doesNotMatch(hint.textContent, /Только по имени/);
+  sync({...cfg, callerVoiceLock: false}, ready);
+  assert.match(hint.textContent, /Только по имени.*Включите «Отвечать только позвавшему»/);
+  sync(cfg, {...ready, modelReady: false});
+  assert.match(hint.textContent, /Только по имени.*WeSpeaker CAM\+\+/);
+  sync(undefined, {...ready, naturalReady: false});
+  assert.match(hint.textContent, /Только по имени/);
+  sync(undefined, ready);
+  assert.doesNotMatch(hint.textContent, /Только по имени/);
 });
 
-test("Перебивание: статус VAD приходит без настроек и сохраняется при локальной смене режима", () => {
-  const {sync, mode, hint, sens, row} = voiceBargeInControls();
-  const cfg = {voiceBargeInMode: "smart", voiceBargeInSensitivity: "low"};
-  const warning = /Сейчас детектор речи недоступен — активны только команды остановки/;
-  sync({...cfg, enabled: false}, {vadReady: false});
-  assert.doesNotMatch(hint.textContent, warning);
-  sync(undefined, {vadReady: false});
-  assert.doesNotMatch(hint.textContent, warning);
-  sync({...cfg, enabled: true}, {vadReady: true});
-  assert.doesNotMatch(hint.textContent, warning);
-  sync(undefined, {vadReady: false});
-  assert.match(hint.textContent, warning);
-  mode.value = "commands";
-  mode.change();
-  assert.doesNotMatch(hint.textContent, warning);
-  assert.equal(row.hidden, true);
-  mode.value = "smart";
-  mode.change();
-  assert.match(hint.textContent, warning);
-  sens.value = "high";
-  sens.change();
-  assert.match(hint.textContent, warning);
-  sync(cfg, {vadReady: true});
-  assert.doesNotMatch(hint.textContent, warning);
-  assert.equal(sens.value, "high");
-});
-
-test("Перебивание: телеметрия учитывает фокус, прежний флаг и значения по умолчанию", () => {
-  const {sync, mode, row, sens, document} = voiceBargeInControls();
-  sync({voiceBargeInMode: "smart", voiceBargeInSensitivity: "low"});
+test("Перебивание: телеметрия не затирает выбор в фокусе и изменения до сохранения", () => {
+  const {sync, mode, hint, saves, document} = voiceBargeInControls();
   document.activeElement = mode;
-  sync({voiceBargeInMode: "full", voiceBargeInSensitivity: "high"});
-  assert.equal(mode.value, "smart");
-  assert.equal(sens.value, "high");
-  document.activeElement = sens;
-  sync({voiceBargeIn: false});
-  assert.equal(row.hidden, false);
-  assert.equal(sens.value, "high");
+  sync({voiceBargeInMode: "off"}, {modelReady: false});
+  assert.equal(mode.value, "name");
   document.activeElement = null;
+  mode.value = "natural";
+  mode.change();
+  assert.match(hint.textContent, /WeSpeaker/);
+  sync({voiceBargeInMode: "off"}, {modelReady: true, naturalReady: true});
+  assert.equal(mode.value, "natural");
+  assert.doesNotMatch(hint.textContent, /WeSpeaker/);
+  assert.deepEqual(saves, ["assistant"]);
+});
+
+test("Перебивание: старые режимы переходят на вызов по имени, явное отключение сохраняется", () => {
+  const {sync, mode, hint} = voiceBargeInControls();
   sync({voiceBargeIn: false});
   assert.equal(mode.value, "off");
-  assert.equal(sens.value, "medium");
-  for (const cfg of [{}, {voiceBargeIn: true}, {voiceBargeInMode: "name", voiceBargeIn: false}]) {
-    sync(cfg);
+  assert.match(hint.textContent, /отключены, даже по имени/);
+  for (const voiceBargeInMode of ["name", "smart", "commands", "full", "unknown"]) {
+    sync({voiceBargeInMode, voiceBargeIn: false});
     assert.equal(mode.value, "name");
+    assert.match(hint.textContent, /назовите имя ассистента.*Шум.*разговор.*«стоп».*не прерывают/);
   }
-  sync({voiceBargeInMode: "unknown", voiceBargeInSensitivity: "unknown"});
+  sync({});
   assert.equal(mode.value, "name");
-  assert.equal(sens.value, "medium");
 });
 
-test("Перебивание: в настройки ассистента попадают и режим, и выбранная чувствительность", () => {
+test("Перебивание: в запросе нет прежней чувствительности и независимых настроек", () => {
   const code = fragment("app.js", 'if (want("assistant") && $("astEnabled"))', 'if (want("assistantMode")');
-  const nodes = {astEnabled: {checked: true}, astKeyRow: {hidden: true}, astVoiceBargeIn: {}, astVoiceBargeInSens: {}};
-  for (const [mode, sensitivity] of [["name", "medium"], ["smart", "low"], ["smart", "medium"], ["smart", "high"], ["off", "high"]]) {
+  const nodes = {astEnabled: {checked: true}, astKeyRow: {hidden: true}, astVoiceBargeIn: {}};
+  for (const mode of ["name", "natural", "off"]) {
     nodes.astVoiceBargeIn.value = mode;
-    nodes.astVoiceBargeInSens.value = sensitivity;
     const payload = {};
     vm.runInNewContext(code, {
       $: id => nodes[id] || {value: ""}, payload, state: {}, want: section => section === "assistant",
@@ -519,9 +481,37 @@ test("Перебивание: в настройки ассистента поп�
       assistantSelection: () => ({mode: "openai"}), getWakePhrase: () => "alisa", currentMemoryNotes: []
     });
     assert.equal(payload.assistant.voiceBargeInMode, mode);
-    assert.equal(payload.assistant.voiceBargeInSensitivity, sensitivity);
+    assert.ok(!("voiceBargeInSensitivity" in payload.assistant));
     assert.ok(!("callerVoiceLock" in payload.assistant) && !("topicMemoryEnabled" in payload.assistant));
+    assert.ok(!("childProfile" in payload.assistant));
   }
+});
+
+test("Голосовой профиль: истечение минуты не начинает запись и не удаляет старую привязку", async () => {
+  const controls = {}, requests = [], timers = new Map();
+  const $ = id => controls[id] ||= {focus() {}, showModal() { this.open = true; }, close() { this.open = false; }};
+  $("listenerPick").value = "Вера";
+  vm.runInNewContext(fragment("app.js", "const voiceDialog =", '$("clearMemoryNotes").onclick'), {
+    $, document: {}, switchingListener: false, showToast() {}, refreshStatus: async () => {},
+    voiceProfiles: {modelReady: true, registered: ["Вера"], recording: false, samples: 0},
+    setTimeout(fn, delay) { timers.set(delay, fn); return delay; }, clearTimeout(id) { timers.delete(id); },
+    async api(path, method, body) {
+      requests.push([path, method, JSON.parse(JSON.stringify(body))]);
+      return {ok: true, samples: 1, registered: true};
+    }
+  });
+  $("voiceEnroll").onclick();
+  const consent = $("voiceConsent"), submit = $("voiceProfileSubmit");
+  await submit.onclick();
+  assert.equal(requests.length, 0);
+  consent.checked = true;
+  consent.onchange();
+  await submit.onclick();
+  assert.match(submit.textContent, /образец 2/);
+  timers.get(60000)();
+  assert.equal($("voiceProfileDialog").open, false);
+  assert.equal(consent.checked, false);
+  assert.deepEqual(requests, [["/api/assistant/voice-profile", "POST", {current: "Вера", action: "sample", consent: true, step: 0}]]);
 });
 
 test("audio settings preserve native input with an empty select and allow explicit changes", () => {
@@ -593,6 +583,9 @@ test("settings search ranks specific actions first and skips unavailable control
   assert.equal(lookup("Wi-Fi")[0].id, "devHost");
   assert.equal(lookup("шепот")[0].id, "astQuietWhisper");
   assert.equal(lookup("только по имени")[0].id, "astVoiceBargeIn");
+  assert.equal(lookup("естественный диалог")[0].id, "astVoiceBargeIn");
+  assert.equal(lookup("привязать голос")[0].id, "listenerPick");
+  assert.equal(lookup("детский профиль")[0].id, "astChildProfile");
   assert.equal(lookup("отвечать только позвавшему")[0].id, "astCallerVoiceLock");
   assert.equal(lookup("память по темам")[0].id, "astTopicMemoryEnabled");
   hidden.add("logDownload");
@@ -858,6 +851,11 @@ test("assistant choices round-trip across both ChatGPT logins and tolerate stale
   assert.throws(() => verifyAssistantSave({config:{assistant:{mode:"gemini"}}}, assistantSelection("openai")));
   assert.throws(() => verifyAssistantSave({config:{assistant:{openaiApiKeySet:false}}}, {openaiApiKey:"test"}));
   assert.throws(() => verifyAssistantSave({config:{assistant:{openaiModel:"gpt-realtime-2.1-mini"}}}, {openaiModel:"gpt-live-1.2"}));
+  const child = {listener: "Общий", childProfile: true};
+  verifyAssistantSave({config: {assistant: child}}, child);
+  assert.throws(() => verifyAssistantSave({config: {assistant: child}}, {childProfile: true}));
+  assert.throws(() => verifyAssistantSave({config: {assistant: child}}, {...child, listener: "Анна"}));
+  assert.throws(() => verifyAssistantSave({config: {assistant: child}}, {...child, childProfile: false}));
   for (const field of ["callerVoiceLock", "topicMemoryEnabled"]) {
     for (const value of [true, false]) {
       const patch = {[field]: value};

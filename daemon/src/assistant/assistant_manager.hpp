@@ -10,8 +10,8 @@
 #include "assistant/conversation_context.hpp"
 #include "assistant/topic_session.hpp"
 #include "assistant/caller_voice.hpp"
+#include "assistant/neural_speaker.hpp"
 #include "assistant/live_turn_policy.hpp"
-#include "assistant/barge_onset_buffer.hpp"
 #include "assistant/silero_barge_vad.hpp"
 #include "assistant/speaker_classifier.hpp"
 #include "config.hpp"
@@ -103,6 +103,9 @@ struct AssistantCallbacks {
     std::function<bool()> on_wyoming_wake;
     // Отдельное от публичной конфигурации хранилище; пустой путь — только ОЗУ.
     std::string topic_memory_path;
+    std::string speaker_model_path, speaker_lib_dir;
+    std::function<VoiceKeys()> voice_keys;
+    std::function<bool(const std::string&, AssistantConfig&)> resolve_listener;
 };
 
 struct DialogEntry {
@@ -129,6 +132,15 @@ public:
     void set_mic_muted(bool muted);
     void set_mic_sensitivity(int sensitivity);
     void set_wyoming_local_kws(bool enabled);
+    uint64_t begin_voice_sample(const std::string& listener, int step);
+    VoiceEnrollment::Result finish_voice_sample(uint64_t ticket) { return enrollment_.finish(speaker_model_,ticket); }
+    bool consume_voice_sample(uint64_t ticket) { return enrollment_.consume(ticket); }
+    void cancel_voice_sample() { enrollment_.cancel(); }
+    bool recording_voice() const { return enrollment_.recording(); }
+    bool voice_model_ready() const { return speaker_model_.ready(); }
+    bool child_restricted() const { return child_restricted_.load(); }
+    bool child_quick_command() const;
+    std::string dialog_listener() const;
 
     void feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms, bool vqe_input = false,
                         float raw_rms = -1.0f, float raw_noise = 0.0f, bool echo_aligned = false);
@@ -195,7 +207,7 @@ private:
         uint64_t epoch = 0;
     };
     // Берём только отрезок до детекции, без последующей речи в очереди KWS.
-    std::vector<int16_t> wake_voice_sample(uint64_t detected_end, const RecoveredWake* recovered);
+    std::vector<int16_t> wake_voice_sample(uint64_t detected_end, const RecoveredWake* recovered, uint64_t* end = nullptr);
     // Отсеиваем посторонний голос в предзаписи тем же фильтром, что и при живом захвате.
     void filter_buffered_audio(std::vector<int16_t>& pcm);
     void reset_caller();
@@ -328,9 +340,16 @@ private:
     std::atomic<int64_t> last_voice_ms_{0};
     mutable std::mutex speaker_mu_;
     SpeakerClassifier speaker_classifier_;
+    SpeakerClassifier dialog_speaker_; // Только допущенные кадры активного разговора.
     std::mutex caller_mu_;
     CallerVoice caller_voice_;
     std::atomic<bool> caller_bound_{false};
+    SpeakerModel speaker_model_;
+    NeuralSpeaker neural_{speaker_model_};
+    VoiceEnrollment enrollment_;
+    mutable std::mutex listener_mu_;
+    std::string dialog_listener_;
+    std::atomic<bool> child_restricted_{false};
     std::atomic<bool> remote_turn_{false};
     std::atomic<bool> remote_recording_{false};
     std::atomic<bool> remote_end_pending_{false};
@@ -368,8 +387,6 @@ private:
     std::mutex stock_mu_;
     StockSpotterHealth stock_health_;
     std::mutex barge_mu_;
-    BargeInGate barge_in_;
-    BargeOnsetWindow barge_onset_{320U * 20U};
     std::mutex smart_vad_load_mu_;
     bool smart_vad_load_attempted_ = false;
     SileroBargeVad smart_barge_vad_;

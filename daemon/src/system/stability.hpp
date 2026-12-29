@@ -103,6 +103,12 @@ inline bool restore(const Value& file, DaemonConfig& candidate, Hash hash) {
         if (!ast->get("voiceBargeInSensitivity")) expected["assistant"].obj_val.erase("voiceBargeInSensitivity");
         if (!ast->get("callerVoiceLock")) expected["assistant"].obj_val.erase("callerVoiceLock");
         if (!ast->get("topicMemoryEnabled")) expected["assistant"].obj_val.erase("topicMemoryEnabled");
+        // Старую свободную речь нельзя восстановить как разрешение на перебивание без проверки голоса.
+        if (const auto* mode = ast->get("voiceBargeInMode"); mode && mode->is_str() &&
+            (mode->as_str() == "commands" || mode->as_str() == "smart" || mode->as_str() == "full")) {
+            expected["assistant"]["voiceBargeInMode"] = *mode;
+            expected["assistant"]["freeBargeIn"] = Value::make_bool(mode->as_str() != "commands");
+        }
         if (!ast->get("voiceBargeInMode")) {
             expected["assistant"].obj_val.erase("voiceBargeInMode");
             if (const auto* flag=ast->get("freeBargeIn"); flag && flag->is_bool())

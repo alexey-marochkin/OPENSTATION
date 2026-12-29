@@ -21,7 +21,8 @@ data class YmTrack(
     internal val localPath: String? = null, // never serialized to the TV/web status
     val restored: Boolean = false,
     val credits: List<YmArtist> = emptyList(),
-    internal val spoken: Boolean = false
+    internal val spoken: Boolean = false,
+    val explicit: Boolean = false
 ) {
     val displayTitle: String get() = if (restored) "↺ $title" else title
     val stableId: String
@@ -29,6 +30,9 @@ data class YmTrack(
 
     val rotorTrackKey: String
         get() = if (albumId.isNotBlank()) "$stableId:$albumId" else stableId
+
+    // Маркировка источника при объединении метаданных может только усилить ограничение.
+    internal fun withExplicit(marked: Boolean): YmTrack = if (marked && !explicit) copy(explicit = true) else this
 
     fun coverUrl(sizePx: Int = 400): String {
         val raw = coverUri.trim()
@@ -59,6 +63,7 @@ data class YmTrack(
         .put("batchId", batchId)
         .put("available", available)
         .put("restored", restored)
+        .apply { if (explicit) put("explicit", true) }
         .put("liked", liked)
         .apply { if (permalinkUrl.isNotBlank()) put("permalinkUrl", permalinkUrl) }
 
@@ -110,6 +115,7 @@ data class YmTrack(
                 artists = artistsStr,
                 credits = credits.toList(),
                 spoken = SearchTrackWave.isSpoken(obj),
+                explicit = ChildMusicPolicy.explicit(obj),
                 album = albumName,
                 albumId = albumId,
                 coverUri = cover,
@@ -140,6 +146,7 @@ data class YmTrack(
                 batchId = obj.optString("batchId", ""),
                 available = obj.optBoolean("available", true),
                 restored = obj.optBoolean("restored", false),
+                explicit = ChildMusicPolicy.explicit(obj),
                 liked = obj.optBoolean("liked", false),
                 permalinkUrl = obj.optString("permalinkUrl", "")
             )
@@ -253,6 +260,7 @@ data class YmPlayerSnapshot(
             o.put("album", currentTrack.album)
             o.put("coverUrl", currentTrack.coverUrl(400))
             o.put("liked", currentTrack.liked)
+            if (currentTrack.explicit) o.put("explicit", true)
             o.put("permalinkUrl", currentTrack.permalinkUrl)
             o.put("currentTrack", currentTrack.toJson())
         } else {
@@ -335,7 +343,7 @@ data class YmPlayerSnapshot(
                 waveMood = o.optString("waveMood", "any"),
                 quality = o.optString("quality", "normal"),
                 codecLabel = o.optString("codecLabel", ""),
-                currentTrack = resolvedTrack,
+                currentTrack = resolvedTrack?.withExplicit(ChildMusicPolicy.explicit(o)),
                 positionMs = o.optLong("positionMs", 0L),
                 durationMs = o.optLong("durationMs", 0L),
                 queueSize = o.optInt("queueSize", 0),

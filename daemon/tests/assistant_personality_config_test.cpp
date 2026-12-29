@@ -140,9 +140,7 @@ int main() {
     assert(defaults.assistant.voice_barge_in_sensitivity == "medium");
     assert(defaults.assistant.wake_interrupt_enabled());
     assert(defaults.assistant.name_only_voice_barge_in());
-    assert(!defaults.assistant.voice_commands_enabled());
-    assert(!defaults.assistant.full_voice_barge_in());
-    assert(!defaults.assistant.smart_voice_barge_in());
+    assert(!defaults.assistant.child_profile);
     assert(!defaults.assistant.speech_voice_barge_in());
     assert(defaults.assistant.caller_voice_lock);
     assert(!defaults.assistant.topic_memory_enabled);
@@ -183,7 +181,7 @@ int main() {
     assert(!music_settings.assistant.quick_music_commands);
     // Modes survive save/load for both backends; unrelated patches preserve them.
     for (const char* provider : {"openai", "gemini"}) {
-        for (const char* mode : {"name", "smart", "full", "commands", "off"}) {
+        for (const char* mode : {"name", "natural", "off"}) {
             DaemonConfig c;
             json::Value patch = json::Value::make_obj();
             patch["assistant"]["mode"] = json::Value::make_str(provider);
@@ -195,14 +193,11 @@ int main() {
             const std::string m(mode);
             assert(c.assistant.wake_interrupt_enabled() == (m != "off"));
             assert(c.assistant.name_only_voice_barge_in() == (m == "name"));
-            assert(c.assistant.voice_commands_enabled() == (m == "smart" || m == "full" || m == "commands"));
-            assert(c.assistant.full_voice_barge_in() == (m == "full"));
-            assert(c.assistant.smart_voice_barge_in() == (m == "smart"));
-            assert(c.assistant.speech_voice_barge_in() == (m == "smart" || m == "full"));
+            assert(c.assistant.speech_voice_barge_in() == (m == "natural"));
             const auto serialized = c.to_json();
             const auto* s_ast = serialized.get("assistant");
             assert(s_ast && s_ast->get("voiceBargeIn")->as_bool() == (m != "off"));
-            assert(s_ast->get("freeBargeIn")->as_bool() == (m == "smart" || m == "full"));
+            assert(s_ast->get("freeBargeIn")->as_bool() == (m == "natural"));
             DaemonConfig restored;
             restored.from_json(serialized);
             restored.sanitize_and_validate();
@@ -232,7 +227,7 @@ int main() {
         // Старый клиент с voiceBargeIn=true без режима не сбрасывает явный активный режим.
         c.from_json(parse_patch(R"({"assistant":{"voiceBargeInMode":"commands"}})"));
         c.from_json(parse_patch(R"({"assistant":{"voiceBargeIn":true}})"));
-        assert(c.assistant.voice_barge_in_mode == "commands");
+        assert(c.assistant.voice_barge_in_mode == "name");
         c.from_json(parse_patch(R"({"assistant":{"voiceBargeInMode":"invalid"}})"));
         c.sanitize_and_validate();
         assert(c.assistant.voice_barge_in_mode == "name");
@@ -285,10 +280,10 @@ int main() {
                 R"(","voiceBargeInSensitivity":"high"}})";
             write_raw(cfg_path, raw);
 
-            // Импорт/частичный патч через from_json не мигрирует старый JSON в name.
+            // Старый клиент не может активировать перебивание без проверки говорящего.
             DaemonConfig imported;
             imported.from_json(parse_patch(raw.c_str()));
-            assert(imported.assistant.voice_barge_in_mode == legacy_mode);
+            assert(imported.assistant.voice_barge_in_mode == "name");
 
             // Первая загрузка старого дискового файла переводит активный режим в name один раз.
             DaemonConfig migrated;
@@ -298,16 +293,16 @@ int main() {
             assert(migrated.assistant.voice_barge_in_sensitivity == "high");
             assert(migrated.voice_barge_in_migrated_on_load);
 
-            // Ручной возврат прежнего режима и сохранение фиксируют выбор пользователя на диске.
+            // Явный выбор нового режима сохраняется после перезапуска.
             DaemonConfig chosen = migrated;
-            chosen.from_json(parse_patch((std::string(R"({"assistant":{"voiceBargeInMode":")") + legacy_mode + "\"}}").c_str()));
+            chosen.from_json(parse_patch(R"({"assistant":{"voiceBargeInMode":"natural"}})"));
             assert(migrated.commit(chosen));
             assert(!migrated.voice_barge_in_migrated_on_load);
 
             DaemonConfig reloaded;
             reloaded.path = cfg_path;
             assert(reloaded.load());
-            assert(reloaded.assistant.voice_barge_in_mode == legacy_mode);
+            assert(reloaded.assistant.voice_barge_in_mode == "natural");
             assert(!reloaded.voice_barge_in_migrated_on_load);
         }
         // В старом дисковом конфиге off и voiceBargeIn=false сохраняются без принудительного включения.
@@ -697,13 +692,13 @@ int main() {
         patch["assistant"]["voiceBargeIn"] = json::Value::make_bool(false);
         patch["assistant"]["freeBargeIn"] = json::Value::make_bool(false);
         modes.from_json(patch);
-        assert(modes.assistant.full_voice_barge_in());
+        assert(modes.assistant.name_only_voice_barge_in());
         const auto saved = modes.to_json();
         const auto* ast = saved.get("assistant");
-        assert(ast && ast->get("voiceBargeIn")->as_bool() && ast->get("freeBargeIn")->as_bool());
+        assert(ast && ast->get("voiceBargeIn")->as_bool() && !ast->get("freeBargeIn")->as_bool());
         DaemonConfig roundtrip;
         roundtrip.from_json(saved);
-        assert(roundtrip.assistant.voice_barge_in_mode == "full");
+        assert(roundtrip.assistant.voice_barge_in_mode == "name");
         patch = json::Value::make_obj();
         patch["assistant"]["freeBargeIn"] = json::Value::make_bool(false);
         modes.from_json(patch);
@@ -716,24 +711,24 @@ int main() {
         modes.from_json(patch);
         assert(modes.assistant.voice_barge_in_mode == "name");
 
-        // Режим smart совместим с legacy freeBargeIn / voiceBargeIn и побеждает при явном указании.
+        // Режим natural совместим с legacy freeBargeIn / voiceBargeIn и побеждает при явном указании.
         patch = json::Value::make_obj();
-        patch["assistant"]["voiceBargeInMode"] = json::Value::make_str("smart");
+        patch["assistant"]["voiceBargeInMode"] = json::Value::make_str("natural");
         patch["assistant"]["voiceBargeInSensitivity"] = json::Value::make_str("high");
         patch["assistant"]["voiceBargeIn"] = json::Value::make_bool(false);
         patch["assistant"]["freeBargeIn"] = json::Value::make_bool(false);
         modes.from_json(patch);
-        assert(modes.assistant.smart_voice_barge_in());
-        assert(!modes.assistant.full_voice_barge_in());
         assert(modes.assistant.speech_voice_barge_in());
-        assert(modes.assistant.voice_commands_enabled());
+        modes.assistant.caller_voice_lock = false;
+        assert(!modes.assistant.speech_voice_barge_in());
+        modes.assistant.caller_voice_lock = true;
         assert(modes.assistant.wake_interrupt_enabled());
         assert(modes.assistant.voice_barge_in_sensitivity == "high");
         const auto smart_saved = modes.to_json();
         const auto* smart_ast = smart_saved.get("assistant");
         assert(smart_ast && smart_ast->get("voiceBargeIn")->as_bool() && smart_ast->get("freeBargeIn")->as_bool());
         assert(smart_ast->get("voiceBargeInSensitivity")->as_str() == "high");
-        // Импорт freeBargeIn=false без voiceBargeInMode переводит smart в name.
+        // Импорт freeBargeIn=false без voiceBargeInMode переводит natural в name.
         patch = json::Value::make_obj();
         patch["assistant"]["freeBargeIn"] = json::Value::make_bool(false);
         modes.from_json(patch);
@@ -743,12 +738,35 @@ int main() {
         patch["assistant"]["freeBargeIn"] = json::Value::make_bool(true);
         modes.from_json(patch);
         assert(modes.assistant.voice_barge_in_mode == "name");
-        // Для явного commands legacy freeBargeIn=false/true режим commands не ломает.
+        // Прежние команды не должны возвращать свободное перебивание.
         modes.from_json(parse_patch(R"({"assistant":{"voiceBargeInMode":"commands"}})"));
         modes.from_json(parse_patch(R"({"assistant":{"freeBargeIn":false}})"));
-        assert(modes.assistant.voice_barge_in_mode == "commands");
+        assert(modes.assistant.voice_barge_in_mode == "name");
         modes.from_json(parse_patch(R"({"assistant":{"freeBargeIn":true}})"));
-        assert(modes.assistant.voice_barge_in_mode == "commands");
+        assert(modes.assistant.voice_barge_in_mode == "name");
+    }
+    {
+        TestDirectory temp("family");
+        DaemonConfig c, loaded;
+        c.path = loaded.path = temp.path() + "/family.json";
+        c.assistant.openai_oauth_voice = "sage";
+        assert(c.change_listener("create", "Тест"));
+        c.assistant.openai_oauth_voice = "ash";
+        c.assistant.openai_delivery = "calm";
+        c.assistant.child_profile = true;
+        c.assistant.memory_notes = {"Заметка профиля"};
+        c.voice_keys["Тест"].resize(512,0);
+        c.voice_keys["Тест"][0] = 1;
+        assert(c.change_listener("select", "Общий"));
+        assert(!c.assistant.child_profile && c.assistant.openai_oauth_voice == "sage");
+        assert(c.save() && loaded.load() && loaded.voice_keys.count("Тест"));
+        assert(!loaded.to_json().get("weSpeakerCamPlusV1"));
+        AssistantConfig selected = loaded.assistant;
+        assert(loaded.apply_listener("Тест",selected));
+        assert(selected.child_profile && selected.openai_oauth_voice == "ash" && selected.openai_delivery == "calm");
+        assert(selected.memory_notes.size()==1 && loaded.assistant.memory_notes.empty());
+        assert(loaded.change_listener("delete", "Тест") && loaded.voice_keys.empty());
+        assert(!loaded.notes_for("Тест"));
     }
 
 }

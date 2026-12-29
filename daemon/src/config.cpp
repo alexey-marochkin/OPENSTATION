@@ -148,6 +148,28 @@ std::string sanitize_git_branch(const std::string& raw) {
 
 } // namespace
 
+// На время разговора копируем только предпочтения, а не ключи и системные настройки.
+bool DaemonConfig::apply_listener(const std::string& name, AssistantConfig& target) const {
+    const auto it = saved_listeners.find(name);
+    const bool current = name == assistant.listener;
+    if (!current && it == saved_listeners.end()) return false;
+    target.voice_name = current ? assistant.voice_name : it->second.voice;
+    target.memory_notes = current ? assistant.memory_notes : it->second.notes;
+    target.openai_voice = current ? assistant.openai_voice : it->second.api_voice;
+    target.openai_oauth_voice = current ? assistant.openai_oauth_voice : it->second.oauth_voice;
+    target.openai_delivery = current ? assistant.openai_delivery : it->second.delivery;
+    target.child_profile = current ? assistant.child_profile : it->second.child;
+    target.listener = name;
+    return true;
+}
+
+// Удалённый профиль не подменяем текущим.
+std::vector<std::string>* DaemonConfig::notes_for(const std::string& name) {
+    if (name.empty() || name == assistant.listener) return &assistant.memory_notes;
+    auto it = saved_listeners.find(name);
+    return it == saved_listeners.end() ? nullptr : &it->second.notes;
+}
+
 bool DaemonConfig::change_listener(const std::string& action, const std::string& name) {
     if (name.empty() || name.size() > 64 || name.front() == ' ' || name.back() == ' ' ||
         std::any_of(name.begin(),name.end(),[](unsigned char c){ return c < 32; })) return false;
@@ -155,18 +177,18 @@ bool DaemonConfig::change_listener(const std::string& action, const std::string&
     if (action == "delete") {
         if (it == saved_listeners.end() || name == "Общий") return false;
         saved_listeners.erase(it);
+        voice_keys.erase(name);
         return true;
     }
     if (name == assistant.listener) return false;
     if (action == "create") {
         if (it != saved_listeners.end() || saved_listeners.size() >= 5) return false;
     } else if (action != "select" || it == saved_listeners.end()) return false;
-    const auto incoming = it == saved_listeners.end() ? ListenerPreferences{} : it->second;
-    saved_listeners[assistant.listener] = {assistant.voice_name,assistant.memory_notes};
+    saved_listeners[assistant.listener] = {assistant.voice_name,assistant.memory_notes,assistant.openai_voice,
+        assistant.openai_oauth_voice,assistant.openai_delivery,assistant.child_profile};
+    if (action == "create") saved_listeners.emplace(name, ListenerPreferences{});
+    apply_listener(name, assistant);
     saved_listeners.erase(name);
-    assistant.listener = name;
-    assistant.voice_name = incoming.voice;
-    assistant.memory_notes = incoming.notes;
     sanitize_and_validate();
     return true;
 }
@@ -411,7 +433,7 @@ void DaemonConfig::sanitize_and_validate() {
             if (clean.size() >= 256) break;
         }
         assistant.openai_api_key = std::move(clean);
-        if (!is_one_of(assistant.voice_barge_in_mode, {"name", "smart", "full", "commands", "off"})) {
+        if (!is_one_of(assistant.voice_barge_in_mode, {"name", "natural", "off"})) {
             assistant.voice_barge_in_mode = "name";
         }
         if (!is_one_of(assistant.voice_barge_in_sensitivity, {"low", "medium", "high"})) {
@@ -866,7 +888,8 @@ json::Value DaemonConfig::to_json() const {
     ast["voiceBargeInMode"] = Value::make_str(assistant.voice_barge_in_mode);
     ast["voiceBargeInSensitivity"] = Value::make_str(assistant.voice_barge_in_sensitivity);
     ast["voiceBargeIn"] = Value::make_bool(assistant.wake_interrupt_enabled()); // legacy clients
-    ast["freeBargeIn"] = Value::make_bool(assistant.speech_voice_barge_in()); // upstream compatibility view
+    ast["freeBargeIn"] = Value::make_bool(assistant.voice_barge_in_mode == "natural");
+    ast["childProfile"] = Value::make_bool(assistant.child_profile);
     ast["callerVoiceLock"] = Value::make_bool(assistant.caller_voice_lock);
     ast["topicMemoryEnabled"] = Value::make_bool(assistant.topic_memory_enabled);
     ast["quietWhisperReply"] = Value::make_bool(assistant.quiet_whisper_reply);
@@ -1321,13 +1344,14 @@ void DaemonConfig::from_json(const json::Value& v) {
             else if (!assistant.wake_interrupt_enabled()) assistant.voice_barge_in_mode = "name";
         } else if (auto* legacy = ast->get("freeBargeIn"); legacy && legacy->is_bool()) {
             // Legacy booleans never opt a saved configuration into full speech interruption.
-            if (!legacy->as_bool() && assistant.speech_voice_barge_in()) assistant.voice_barge_in_mode = "name";
+            if (!legacy->as_bool() && assistant.voice_barge_in_mode == "natural") assistant.voice_barge_in_mode = "name";
             else if (legacy->as_bool() && !assistant.wake_interrupt_enabled()) assistant.voice_barge_in_mode = "name";
         }
         if (auto* x = ast->get("voiceBargeInSensitivity"); x && x->is_str()) {
             assistant.voice_barge_in_sensitivity = x->as_str();
         }
         if (auto* x = ast->get("callerVoiceLock"); x && x->is_bool()) assistant.caller_voice_lock = x->as_bool();
+        if (auto* x = ast->get("childProfile"); x && x->is_bool()) assistant.child_profile = x->as_bool();
         if (auto* x = ast->get("topicMemoryEnabled"); x && x->is_bool()) assistant.topic_memory_enabled = x->as_bool();
         if (auto* x = ast->get("quietWhisperReply"); x && x->is_bool()) assistant.quiet_whisper_reply = x->as_bool();
         if (auto* x = ast->get("speakerRecognition"); x && x->is_bool()) assistant.speaker_recognition = x->as_bool();
@@ -1576,15 +1600,8 @@ bool DaemonConfig::load() {
     from_json(v);
     // Одноразовая миграция старого дискового конфига: ранее активные режимы перебивания
     // переводим в "name", сохраняя "off" и не перетирая последующий явный выбор после save().
-    const auto* migrated_flag = v.get("voiceBargeInNameMigrated");
-    const bool barge_migrated = migrated_flag && migrated_flag->is_bool() && migrated_flag->as_bool();
-    if (!barge_migrated && assistant.voice_barge_in_mode != "off" &&
-        assistant.voice_barge_in_mode != "name") {
-        LOGI("Config", "Migrated legacy voiceBargeInMode '%s' -> 'name'",
-             assistant.voice_barge_in_mode.c_str());
-        assistant.voice_barge_in_mode = "name";
-        voice_barge_in_migrated_on_load = true;
-    }
+    if (auto* ast = v.get("assistant"); ast && ast->get("voiceBargeInMode"))
+        voice_barge_in_migrated_on_load = is_one_of(ast->get("voiceBargeInMode")->as_str(), {"smart","full","commands"});
     saved_listeners.clear();
     assistant.listener = "Общий";
     if (auto* a = v.get("assistant"); a && a->get("listener")) {
@@ -1596,14 +1613,33 @@ bool DaemonConfig::load() {
             if (name.empty() || name.size()>64 || name==assistant.listener || !data.is_obj()) continue;
             ListenerPreferences prefs;
             if (auto* voice=data.get("voice")) prefs.voice=voice->as_str("Aoede");
+            if (auto* x=data.get("apiVoice")) prefs.api_voice=x->as_str("marin");
+            if (auto* x=data.get("oauthVoice")) prefs.oauth_voice=x->as_str("marin");
+            if (auto* x=data.get("delivery")) prefs.delivery=x->as_str("natural");
+            if (auto* x=data.get("child")) prefs.child=x->as_bool(false);
             if (auto* notes=data.get("notes"); notes && notes->is_arr()) {
                 for (const auto& n : notes->arr_val) {
-                    if (n.is_str() && n.as_str().size() <= 240) prefs.notes.push_back(n.as_str());
-                    if (prefs.notes.size()>=25) break;
+                    if (n.is_str() && n.as_str().size() <= 2000) prefs.notes.push_back(n.as_str());
+                    if (prefs.notes.size()>=200) break;
                 }
             }
             saved_listeners[name]=std::move(prefs);
             if (saved_listeners.size()>=5) break;
+        }
+    }
+    voice_keys.clear();
+    if (const auto* keys = v.get("weSpeakerCamPlusV1"); keys && keys->is_obj()) {
+        for (const auto& [name, data] : keys->obj_val) {
+            if (name.empty() || name == "Общий" || !notes_for(name) || !data.is_arr() || data.arr_val.size() != 512) continue;
+            std::vector<float> key;
+            double norm = 0;
+            for (const auto& item : data.arr_val) {
+                if (!item.is_num()) break;
+                const double x = item.as_double();
+                if (!std::isfinite(x) || std::abs(x) > 1) break;
+                key.push_back(static_cast<float>(x)); norm += x*x;
+            }
+            if (key.size() == 512 && std::abs(norm - 1.0) < .005) voice_keys[name] = std::move(key);
         }
     }
     LOGI("Config", "Loaded config from %s", path.c_str());
@@ -1639,10 +1675,19 @@ bool DaemonConfig::save() const {
         return false;
     }
     auto persisted = to_json();
-    persisted["voiceBargeInNameMigrated"] = json::Value::make_bool(true);
+    for (const auto& [name, key] : voice_keys) {
+        if (name.empty() || name == "Общий" || (name != assistant.listener && !saved_listeners.count(name))) continue;
+        auto values = json::Value::make_arr();
+        for (float x : key) values.push(json::Value::make_num(x));
+        persisted["weSpeakerCamPlusV1"][name] = std::move(values);
+    }
     for (const auto& [name,prefs] : saved_listeners) {
         auto& p = persisted["savedListeners"][name];
         p["voice"] = json::Value::make_str(prefs.voice);
+        p["apiVoice"] = json::Value::make_str(prefs.api_voice);
+        p["oauthVoice"] = json::Value::make_str(prefs.oauth_voice);
+        p["delivery"] = json::Value::make_str(prefs.delivery);
+        p["child"] = json::Value::make_bool(prefs.child);
         auto notes=json::Value::make_arr();
         for (const auto& note : prefs.notes) notes.push(json::Value::make_str(note));
         p["notes"] = std::move(notes);

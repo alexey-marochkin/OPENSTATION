@@ -989,13 +989,35 @@
             </div>
             <p class="hint" id="astRouteStatus" role="status"></p>
             <h2>Семейные профили</h2>
-            <p class="hint">В каждом профиле можно настроить голос и заметки. Профили видны всем, у кого есть доступ к панели.</p>
+            <p class="hint">У каждого профиля свои заметки и голос ответа. Профили видны всем, у кого есть доступ к панели.</p>
             <div class="form-row">
               <label for="listenerPick">Активный профиль</label>
               <select id="listenerPick"><option>Общий</option></select>
             </div>
+            <div class="form-row dialog-option">
+              <label class="toggle-row" for="astChildProfile">
+                <span>Детский профиль</span>
+                <input type="checkbox" id="astChildProfile" aria-describedby="astChildProfileHint astChildProfileStatus" />
+              </label>
+              <div class="hint" id="astChildProfileHint">Блокировать музыку 18+ и Explicit. При вероятном детском голосе ограничение включается и без отметки. Оценка по голосу может ошибаться. Если плеер не поддерживает фильтр, станция заблокирует голосовой запуск музыки для ребёнка.</div>
+              <div class="hint" id="astChildProfileStatus" role="status"></div>
+              <div class="save-receipt">
+                <span id="astChildProfileError" role="alert"></span>
+                <button type="button" class="btn btn-sm" id="astChildProfileRetry" hidden>Повторить</button>
+              </div>
+            </div>
             <button type="button" class="btn btn-sm" id="listenerAdd">Создать профиль</button>
             <div id="listenerDelete"></div>
+            <div class="form-row" id="voiceProfileControls" role="group" aria-labelledby="voiceProfileTitle">
+              <h3 id="voiceProfileTitle">Голосовая привязка</h3>
+              <div class="hint" id="voiceProfileStatus" role="status">Ожидание данных станции…</div>
+              <div class="hint" id="voiceModelHint" hidden>Для распознавания нужна отдельная модель WeSpeaker CAM++. Подготовьте её на компьютере с помощью <code>scripts/prepare_speaker_model.py</code>, затем установите на станцию.</div>
+              <div class="hint">Если есть голосовые привязки, при вызове по имени незнакомый голос получит профиль «Общий». Он же используется, если распознавание выключено или недоступно. Без привязок действует выбранный профиль.</div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="voiceEnroll" aria-haspopup="dialog" aria-controls="voiceProfileDialog" aria-describedby="voiceProfileStatus" disabled>Привязать голос</button>
+                <button type="button" class="btn btn-sm" id="voiceUnlink" aria-haspopup="dialog" aria-controls="voiceProfileDialog" hidden>Удалить привязку</button>
+              </div>
+            </div>
           </div>
 
           <div class="card">
@@ -1295,7 +1317,7 @@
                     <span>Отвечать только позвавшему</span>
                     <input type="checkbox" id="astCallerVoiceLock" checked aria-describedby="astCallerVoiceHint astCallerVoiceStatus" />
                   </label>
-                  <div class="hint" id="astCallerVoiceHint">До конца диалога станция локально сравнивает новые реплики с голосом того, кто назвал имя ассистента. Это эксперимент, а не идентификация человека. При наложении голосов возможны ошибки и пропуски реплик.</div>
+                  <div class="hint" id="astCallerVoiceHint">До конца диалога станция локально сравнивает новые реплики с голосом того, кто назвал имя ассистента. Это эксперимент, а не идентификация человека. При наложении голосов возможны ошибки и пропуски реплик. Без этой настройки или модели WeSpeaker CAM++ «Естественный диалог» работает как «Только по имени».</div>
                   <div class="hint" id="astCallerVoiceStatus" role="status">Ожидание данных…</div>
                   <div class="save-receipt">
                     <span id="astCallerVoiceLockError" role="alert"></span>
@@ -1426,21 +1448,10 @@
                     <label for="astVoiceBargeIn">Голосовое перебивание агента</label>
                     <select id="astVoiceBargeIn" aria-describedby="astVoiceBargeInHint">
                       <option value="name" selected>Только по имени</option>
-                      <option value="smart">Умное</option>
-                      <option value="full">Полное</option>
-                      <option value="commands">По имени и командам</option>
-                      <option value="off">Выкл.</option>
+                      <option value="natural">Естественный диалог</option>
+                      <option value="off">Выключено</option>
                     </select>
                     <div class="hint" id="astVoiceBargeInHint" aria-live="polite"></div>
-                  </div>
-                  <div class="form-row" id="astVoiceBargeInSensRow" hidden>
-                    <label for="astVoiceBargeInSens">Чувствительность умного перебивания</label>
-                    <select id="astVoiceBargeInSens" aria-describedby="astVoiceBargeInSensHint">
-                      <option value="low">Низкая</option>
-                      <option value="medium" selected>Средняя</option>
-                      <option value="high">Высокая</option>
-                    </select>
-                    <div class="hint" id="astVoiceBargeInSensHint" aria-live="polite"></div>
                   </div>
                   <div data-provider="gemini">
                     <div class="form-row">
@@ -3310,6 +3321,24 @@
     </div>
   </div>
 
+  <dialog class="panel-sheet" id="voiceProfileDialog" aria-labelledby="voiceProfileHeading" aria-describedby="voiceProfileDescription">
+    <div class="row-between"><h2 id="voiceProfileHeading"></h2></div>
+    <div id="voiceProfileDescription"></div>
+    <div id="voiceSampleFields">
+      <p class="hint" id="voiceSamplePrivacy">Микрофон станции запишет три образца по 4 секунды, каждый по отдельному нажатию. Между образцами — до 60 секунд. На станции сохраняется только вектор голоса, без аудио. Это не авторизация.</p>
+      <label class="toggle-row" for="voiceConsent">
+        <input type="checkbox" id="voiceConsent" autocomplete="off" aria-describedby="voiceSamplePrivacy" />
+        <span>Соглашаюсь на запись моего голоса и хранение его вектора на станции</span>
+      </label>
+      <div id="voiceSampleProgress" role="status"></div>
+      <div class="hint" id="voiceSamplePhrase"></div>
+    </div>
+    <div id="voiceProfileError" role="alert"></div>
+    <div class="btn-row">
+      <button type="button" class="btn" id="voiceProfileCancel" autofocus>Отмена</button>
+      <button type="button" class="btn btn-accent" id="voiceProfileSubmit"></button>
+    </div>
+  </dialog>
   <dialog class="panel-sheet" id="clearTopicsDialog" aria-labelledby="clearTopicsTitle" aria-describedby="clearTopicsHint">
     <div class="row-between"><h2 id="clearTopicsTitle">Очистить память по темам?</h2></div>
     <p id="clearTopicsHint">Все темы текущего профиля будут удалены без возможности восстановления. Обычные заметки останутся.</p>
