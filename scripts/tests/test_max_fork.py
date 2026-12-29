@@ -55,6 +55,19 @@ class MaxForkTest(unittest.TestCase):
         self.assertIn("Ассистент", second["changelog"])
         self.assertEqual([k for k in first["files"] if first["files"][k] != second["files"][k]], ["daemon"])
 
+    # Описание третьего выпуска должно отражать Silero VAD и подготовку ChatGPT Realtime.
+    def test_third_release(self):
+        second_tag = "v2.0.46-fork.2"
+        self.tag = second_tag
+        self.binary.write_bytes(self.binary.read_bytes().replace(b"-fork.1", b"-fork.2"))
+        second = self.generate()
+        self.tag = "v2.0.46-fork.3"
+        self.binary.write_bytes(self.binary.read_bytes().replace(b"-fork.2", b"-fork.3"))
+        third = self.generate()
+        self.assertIn("Silero VAD", third["changelog"])
+        self.assertIn("ChatGPT Realtime", third["changelog"])
+        self.assertEqual([k for k in second["files"] if second["files"][k] != third["files"][k]], ["daemon"])
+
     # Подмена APK вместе с соответствующим хешем в базе не должна пройти.
     def test_changed_apk(self):
         (self.root / "OpenStationIME.apk").write_bytes(b"bad")
