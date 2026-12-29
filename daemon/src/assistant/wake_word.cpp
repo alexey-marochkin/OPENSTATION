@@ -261,6 +261,7 @@ void WakeWordEngine::update_settings(const WakeWordSettings& settings) {
         settings.quick_music_commands != settings_.quick_music_commands ||
         settings.keywords != settings_.keywords ||
         settings.stop_keywords != settings_.stop_keywords ||
+        settings.name_only != settings_.name_only ||
         std::abs(settings.threshold - settings_.threshold) > 1e-4f ||
         std::abs(settings.score - settings_.score) > 1e-4f ||
         settings.giga_ezh_enabled != settings_.giga_ezh_enabled ||
@@ -873,7 +874,7 @@ void WakeWordEngine::worker_loop() {
         // "Name, stop" is one utterance: accepting its name cannot mute stop.
         if (!keyword_cooldown.accept(hit, now_ms)) return;
         if (is_voice_stop_keyword(hit)) clear_stop_stream();
-        if (has_stop_graph && !is_voice_stop_keyword(hit)) {
+        if (has_stop_graph && !cur_cfg.name_only && !is_voice_stop_keyword(hit)) {
             // A streaming encoder can consume the following short "stop" in the
             // same chunk that reports the name. Replay that tail in a stop-only
             // graph during the existing name cooldown, without a second model.
@@ -1407,8 +1408,9 @@ void WakeWordEngine::worker_loop() {
                                     pending_wake = std::move(hit);
                                     pending_was_during_reply = true; // this branch was entered during reply playback
                                     pending_deadline = now + std::chrono::milliseconds(110);
-                                } else if (is_voice_stop_keyword(hit)) {
-                                    // Keep the original deadline; a stop wins over a pending name.
+                                } else if (cur_cfg.name_only ? !is_voice_stop_keyword(hit) && is_voice_stop_keyword(pending_wake)
+                                                            : is_voice_stop_keyword(hit)) {
+                                    // Не откладываем решение, но сохраняем имя в паре «Алиса, стоп».
                                     pending_end_sample = window_end_sample;
                                     pending_audio_ms = audio_ms;
                                     pending_wake = std::move(hit);

@@ -5,6 +5,7 @@
 #include "assistant/assistant_intents.hpp"
 #include "assistant/volume_command.hpp"
 #include "assistant/assistant_catalog.hpp"
+#include "assistant/home_device_routes.hpp"
 #include "assistant/music_reply_policy.hpp"
 #include "assistant/music_router.hpp"
 #include "assistant/agent_action.hpp"
@@ -229,7 +230,8 @@ int64_t steady_ms_main() {
 openstation::json::Value probe_openai_json(const std::string& api_key_in,
                                            const std::string& model_in,
                                            const std::string& voice_in,
-                                           bool transcription) {
+                                           bool transcription,
+                                           const openstation::ToolCatalogOptions& tool_opts = {}) {
     using namespace openstation;
     using json::Value;
 
@@ -306,7 +308,7 @@ openstation::json::Value probe_openai_json(const std::string& api_key_in,
     params.instructions = "You are a connectivity probe. Reply with one short word.";
     params.voice = cfg.openai_voice;
     params.transcription = transcription;
-    params.tools = openai_rt::convert_tool_decls(build_tool_decls(cfg, "openai", json::Value::make_arr()));
+    params.tools = openai_rt::convert_tool_decls(build_tool_decls(cfg, "openai", json::Value::make_arr(), tool_opts));
     params.event_id_prefix = "evtprobe";
     openai_rt::Session proto(params);
     bool ready = false;
@@ -745,6 +747,9 @@ int main(int argc, char** argv) {
 
     DaemonConfig cfg;
     const bool loaded_cfg = cfg.load();
+    if (loaded_cfg && cfg.voice_barge_in_migrated_on_load && !cfg.save()) {
+        LOGW("Config", "Не удалось сохранить режим перебивания по имени; повторим при следующем запуске");
+    }
     if (is_one) {
         const std::string lb_marker = std::string(dev_prof.data_dir) + "/.one_loopback_ch7_v1";
         if (!loaded_cfg) {
@@ -1327,6 +1332,78 @@ int main(int argc, char** argv) {
             return leds.led_animation(on ? "light_on" : "light_off", 3200);
         }
         return false;
+    };
+
+    // Локальное хранилище проверенных маршрутов УД (вне config.json, без токенов и сырых ID) и оперативный кэш.
+    openstation::home_routes::HomeDeviceRouteStore home_route_store;
+    openstation::home_routes::ObservedHomeCatalog observed_home_catalog;
+    std::mutex home_routes_save_mu;
+    std::string home_routes_path;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        home_routes_path = cfg.path + ".home_routes";
+        home_route_store.load(home_routes_path);
+        if (home_route_store.sync_with_config(cfg.home_assistant, cfg.yandex_iot)) {
+            std::lock_guard<std::mutex> slk(home_routes_save_mu);
+            home_route_store.save(home_routes_path);
+        }
+    }
+    auto save_home_routes_locked = [&]() {
+        std::lock_guard<std::mutex> slk(home_routes_save_mu);
+        home_route_store.save(home_routes_path);
+    };
+    auto sync_home_routes_with_config = [&](const HomeAssistantConfig& ha,
+                                            const YandexIotConfig& yiot,
+                                            bool clear_ha_cache = false,
+                                            bool clear_yiot_cache = false) {
+        if (clear_ha_cache || !openstation::ha_is_configured(ha)) observed_home_catalog.clear_ha();
+        if (clear_yiot_cache || !openstation::yandex_iot_is_configured(yiot)) {
+            observed_home_catalog.clear_yandex();
+            if (clear_yiot_cache || yiot.token.empty()) {
+                std::lock_guard<std::mutex> lk(yiot_types_mu);
+                yiot_device_types.clear();
+            }
+        }
+        if (home_route_store.sync_with_config(ha, yiot)) {
+            save_home_routes_locked();
+        }
+    };
+    auto collect_ha_target_hashes = [](const json::Value& entities) {
+        std::set<std::string> hashes;
+        if (!entities.is_arr()) return hashes;
+        for (const auto& e : entities.arr_val) {
+            if (!e.is_obj()) continue;
+            const auto* eid = e.get("entity_id");
+            if (!eid || !eid->is_str() || eid->as_str().empty()) continue;
+            const auto* dom = e.get("domain");
+            const std::string domain = (dom && dom->is_str()) ? dom->as_str() : "";
+            const std::string kind = (domain == "scene" || domain == "script") ? "scenario" : "device";
+            hashes.insert(openstation::home_routes::target_fingerprint("ha", kind, eid->as_str()));
+        }
+        return hashes;
+    };
+    auto collect_yandex_target_hashes = [](const YandexIotConfig& yiot, const json::Value& info_body) {
+        std::set<std::string> hashes;
+        if (!info_body.is_obj()) return hashes;
+        if (const auto* devs = info_body.get("devices"); devs && devs->is_arr()) {
+            for (const auto& d : devs->arr_val) {
+                if (!d.is_obj()) continue;
+                const auto* did = d.get("id");
+                if (did && did->is_str() && yiot.allows_device(did->as_str())) {
+                    hashes.insert(openstation::home_routes::target_fingerprint("yandex", "device", did->as_str()));
+                }
+            }
+        }
+        if (const auto* scens = info_body.get("scenarios"); scens && scens->is_arr()) {
+            for (const auto& s : scens->arr_val) {
+                if (!s.is_obj()) continue;
+                const auto* sid = s.get("id");
+                if (sid && sid->is_str() && YandexIotConfig::valid_id(sid->as_str())) {
+                    hashes.insert(openstation::home_routes::target_fingerprint("yandex", "scenario", sid->as_str()));
+                }
+            }
+        }
+        return hashes;
     };
 
     // Runtime state and TuyaConfig share cfg_mu. Do not hold it during HTTP calls.
@@ -6267,11 +6344,7 @@ int main(int argc, char** argv) {
             ctx += " — честно сообщи пользователю, что сейчас НЕ слышишь микрофон станции";
         }
         ctx += ")\n";
-        if (!c.home_assistant.url.empty() && !c.home_assistant.token.empty()) {
-            ctx += "- Home Assistant подключён (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен и их состояний ВСЕГДА вызывай ha_get_states, для управления — ha_call_service, а для истории/расхода за период — ha_get_history / ha_get_statistics (с change/totalChange и локальным смещением времени).\n";
-        } else {
-            ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
-        }
+        ctx += home_assistant_summary(c.home_assistant);
         ctx += yandex_iot_summary(c.yandex_iot);
         ctx += zigbee.get_assistant_summary();
         ctx += house.get_assistant_summary();
@@ -6491,6 +6564,28 @@ int main(int argc, char** argv) {
         }
         return parsed;
     };
+    auto current_tool_options = [&]() -> openstation::ToolCatalogOptions {
+        openstation::ToolCatalogOptions opts;
+        opts.include_tv_hdmi_cec = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
+                                   (!is_one || hw::read_yst1_hdmi_plugged());
+        opts.include_new_year_mood = (new_year_plugin != nullptr && new_year_plugin->current_state().enabled);
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            opts.include_home_assistant = openstation::ha_is_configured(cfg.home_assistant);
+            opts.include_yandex_iot = openstation::yandex_iot_is_configured(cfg.yandex_iot);
+        }
+        return opts;
+    };
+    auto connected_home_tools_hint = [&](const openstation::ToolCatalogOptions& opts) -> std::string {
+        std::string list;
+        auto add = [&](const char* item) {
+            if (!list.empty()) list += " или ";
+            list += item;
+        };
+        if (opts.include_yandex_iot) add("yandex_iot_control");
+        if (opts.include_home_assistant) add("ha_call_service");
+        return list;
+    };
     auto build_agent_exec_cfg = [&]() -> openstation::AgentExecConfig {
         openstation::AgentExecConfig ac;
         ac.display_action = display_action;
@@ -6507,12 +6602,7 @@ int main(int argc, char** argv) {
             }
         }
         ac.plugin_tools = plugins.get_assistant_tool_decls();
-        {
-            const bool cec_ok = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
-                                (!is_one || hw::read_yst1_hdmi_plugged());
-            ac.tool_options.include_tv_hdmi_cec = cec_ok;
-            ac.tool_options.include_new_year_mood = (new_year_plugin != nullptr && new_year_plugin->current_state().enabled);
-        }
+        ac.tool_options = current_tool_options();
         return ac;
     };
     auto perform_tool = [&](const std::string& name, const json::Value& args,
@@ -6550,10 +6640,14 @@ int main(int argc, char** argv) {
             const auto run_res = agent_orchestrator->run_sync(ag, goal, exec_cfg, abort, /*fallback_to_live_on_exhaust=*/true);
             Value out = run_res.to_json();
             if (run_res.fallback_to_live) {
+                std::string fallback_tools = "music_control, web_search, fetch_url, zigbee_control, zigbee_rename_device";
+                if (exec_cfg.tool_options.include_home_assistant) fallback_tools += ", ha_call_service";
+                if (exec_cfg.tool_options.include_yandex_iot) fallback_tools += ", yandex_iot_control";
+                fallback_tools += ", shell_exec, look_at_screen и т.д.";
                 out["instruction"] = Value::make_str(
                     "Исполнительный агент (gemini-3.6-flash) недоступен на всех ключах. "
                     "Выполни задачу пользователя самостоятельно прямо сейчас своими инструментами "
-                    "(music_control, web_search, fetch_url, zigbee_control, zigbee_rename_device, ha_call_service, shell_exec, look_at_screen и т.д.) "
+                    "(" + fallback_tools + ") "
                     "и кратко ответь по-русски. Не упоминай ошибку агента.");
             } else if (ag == "yandex_music" && run_res.ok) {
                 bool started_music = false;
@@ -6853,6 +6947,7 @@ int main(int argc, char** argv) {
             res["ip"] = Value::make_str(MdnsResponder::detect_local_ipv4());
             res["activeTimers"] = timers.list_timers_json();
             res["music"] = get_music_json();
+            res["homeAssistant"] = home_assistant_diagnostics(c.home_assistant);
             res["yandexIot"] = yandex_iot_diagnostics(c.yandex_iot);
             return res;
         }
@@ -6866,6 +6961,7 @@ int main(int argc, char** argv) {
             res["ok"] = Value::make_bool(true);
             res["device"] = Value::make_str(platform::current_profile().display_name);
             res["hostname"] = Value::make_str(c.device_hostname);
+            res["homeAssistant"] = home_assistant_diagnostics(c.home_assistant);
             res["yandexIot"] = yandex_iot_diagnostics(c.yandex_iot);
             res["ip"] = Value::make_str(MdnsResponder::detect_local_ipv4());
             auto daemon_up = std::chrono::duration_cast<std::chrono::seconds>(
@@ -7440,10 +7536,13 @@ int main(int argc, char** argv) {
 
         if (name == "new_year_mood") {
             if (!new_year_plugin || !new_year_plugin->current_state().enabled) {
+                const std::string home_tools = connected_home_tools_hint(current_tool_options());
                 res["ok"] = Value::make_bool(false);
                 res["code"] = Value::make_str("plugin_disabled");
                 res["error"] = Value::make_str(
-                    "Плагин «Новогоднее настроение» выключен. Если речь об умной гирлянде или розетке, управляй ею через yandex_iot_control или ha_call_service.");
+                    home_tools.empty()
+                        ? "Плагин «Новогоднее настроение» выключен. Если речь об умной гирлянде или розетке, управляй ею через подключённые устройства умного дома."
+                        : ("Плагин «Новогоднее настроение» выключен. Если речь об умной гирлянде или розетке, управляй ею через " + home_tools + "."));
                 return res;
             }
             const bool en = args.get("enabled") ? args.get("enabled")->as_bool(true) : true;
@@ -8417,12 +8516,15 @@ int main(int argc, char** argv) {
             const bool cec_ok = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
                                 (!is_one || hw::read_yst1_hdmi_plugged());
             if (!cec_ok) {
+                const std::string home_tools = connected_home_tools_hint(current_tool_options());
                 res["ok"] = Value::make_bool(false);
                 res["code"] = Value::make_str(is_midi ? "not_supported_on_midi" : "hdmi_cec_unavailable");
                 res["error"] = Value::make_str(
                     is_midi
                         ? "HDMI-CEC недоступен на Yandex Station Midi"
-                        : "HDMI-CEC недоступен (нет /sys/class/cec/cmd или HDMI не подключён). Если телевизор добавлен в умный дом, управляй им через yandex_iot_control или ha_call_service.");
+                        : (home_tools.empty()
+                            ? "HDMI-CEC недоступен (нет /sys/class/cec/cmd или HDMI не подключён). Если телевизор добавлен в умный дом, управляй им через подключённые устройства умного дома."
+                            : ("HDMI-CEC недоступен (нет /sys/class/cec/cmd или HDMI не подключён). Если телевизор добавлен в умный дом, управляй им через " + home_tools + ".")));
                 res["stopSession"] = Value::make_bool(is_midi);
                 return res;
             }
@@ -9096,15 +9198,47 @@ int main(int argc, char** argv) {
 
         if (name == "ha_get_states") {
             HomeAssistantConfig ha;
+            YandexIotConfig yiot;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 ha = cfg.home_assistant;
+                yiot = cfg.yandex_iot;
             }
             std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
             std::string query = args.get("query") ? args.get("query")->as_str() : "";
-            return openstation::ha_fetch_states_with(
-                ha, openstation::http_perform, domain, query,
-                /*for_assistant=*/true, /*max_items=*/60, &g_stop).body;
+            json::Value yandex_raw;
+            json::Value body = openstation::home_routes::ha_get_states_with_cross_search(
+                ha, yiot, openstation::http_perform, domain, query, abort, &yandex_raw, &home_route_store);
+            if (body.is_obj() && body.get("ok") && body.get("ok")->as_bool(false)) {
+                const std::string ha_fp = openstation::home_routes::ha_account_fingerprint(ha);
+                const bool full_snap = openstation::ha_trim_copy(domain).empty() &&
+                                       openstation::ha_trim_copy(query).empty() &&
+                                       !(body.get("truncated") && body.get("truncated")->as_bool(false));
+                if (const auto* ents = body.get("entities"); ents && ents->is_arr()) {
+                    observed_home_catalog.update_ha(ha_fp, *ents, full_snap);
+                    if (full_snap && home_route_store.prune_missing_targets("ha", ha_fp, collect_ha_target_hashes(*ents))) {
+                        save_home_routes_locked();
+                    }
+                }
+            }
+            if (yandex_raw.is_obj() && yandex_raw.get("ok") && yandex_raw.get("ok")->as_bool(false)) {
+                const std::string yiot_fp = openstation::home_routes::yandex_account_fingerprint(yiot);
+                observed_home_catalog.update_yandex(yiot_fp, yiot, yandex_raw, true);
+                if (const auto* devs = yandex_raw.get("devices"); devs && devs->is_arr()) {
+                    std::lock_guard<std::mutex> lk(yiot_types_mu);
+                    for (const auto& d : devs->arr_val) {
+                        const auto* did = d.get("id");
+                        const auto* dt = d.get("type");
+                        if (did && did->is_str() && dt && dt->is_str() && yiot.allows_device(did->as_str())) {
+                            yiot_device_types[did->as_str()] = dt->as_str();
+                        }
+                    }
+                }
+                if (home_route_store.prune_missing_targets("yandex", yiot_fp, collect_yandex_target_hashes(yiot, yandex_raw))) {
+                    save_home_routes_locked();
+                }
+            }
+            return body;
         }
 
         if (name == "ha_get_history") {
@@ -9166,11 +9300,25 @@ int main(int argc, char** argv) {
             }
             auto r = openstation::ha_call_service_with(
                 ha, openstation::http_perform, domain, service, entity_id,
-                &extra, /*allow_assistant_domains=*/true, &g_stop);
+                &extra, /*allow_assistant_domains=*/true, abort);
+            const std::string ha_fp = openstation::home_routes::ha_account_fingerprint(ha);
             if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
                 leds.trigger_task_icon("sparkle", 80, 220, 255, 3600);
                 if (domain == "scene" || domain == "script" || domain == "automation") {
                     r.body["stopSession"] = Value::make_bool(true);
+                }
+                openstation::home_routes::ObservedHomeTarget target;
+                if (observed_home_catalog.lookup_ha(ha_fp, entity_id, target)) {
+                    const std::string th = openstation::home_routes::target_fingerprint("ha", target.kind, entity_id);
+                    if (home_route_store.record_verified_success("ha", target.kind, target.name, target.room, ha_fp, th)) {
+                        save_home_routes_locked();
+                    }
+                }
+            } else if (r.body.get("error") && r.body.get("error")->is_str() &&
+                       (r.body.get("error")->as_str() == "http_404" || r.body.get("error")->as_str() == "not_found")) {
+                const std::string kind = (domain == "scene" || domain == "script") ? "scenario" : "device";
+                if (home_route_store.forget_target("ha", openstation::home_routes::target_fingerprint("ha", kind, entity_id))) {
+                    save_home_routes_locked();
                 }
             }
             return r.body;
@@ -9178,20 +9326,42 @@ int main(int argc, char** argv) {
 
         if (name == "yandex_iot_devices") {
             YandexIotConfig yiot;
+            HomeAssistantConfig ha;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 yiot = cfg.yandex_iot;
+                ha = cfg.home_assistant;
             }
-            auto info = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop);
-            if (const auto* devs = info.body.get("devices"); devs && devs->is_arr()) {
-                std::lock_guard<std::mutex> lk(yiot_types_mu);
-                for (const auto& d : devs->arr_val) {
-                    const auto* did = d.get("id");
-                    const auto* dt = d.get("type");
-                    if (did && did->is_str() && dt && dt->is_str()) yiot_device_types[did->as_str()] = dt->as_str();
+            const std::string query = args.get("query") ? args.get("query")->as_str() : "";
+            json::Value yandex_full;
+            json::Value ha_raw_entities;
+            json::Value body = openstation::home_routes::yandex_iot_devices_with_cross_search(
+                yiot, ha, openstation::http_perform, query, abort, &yandex_full, &ha_raw_entities, &home_route_store);
+            if (yandex_full.is_obj() && yandex_full.get("ok") && yandex_full.get("ok")->as_bool(false)) {
+                const std::string yiot_fp = openstation::home_routes::yandex_account_fingerprint(yiot);
+                observed_home_catalog.update_yandex(yiot_fp, yiot, yandex_full, true);
+                if (const auto* devs = yandex_full.get("devices"); devs && devs->is_arr()) {
+                    std::lock_guard<std::mutex> lk(yiot_types_mu);
+                    for (const auto& d : devs->arr_val) {
+                        const auto* did = d.get("id");
+                        const auto* dt = d.get("type");
+                        if (did && did->is_str() && dt && dt->is_str() && yiot.allows_device(did->as_str())) {
+                            yiot_device_types[did->as_str()] = dt->as_str();
+                        }
+                    }
+                }
+                if (home_route_store.prune_missing_targets("yandex", yiot_fp, collect_yandex_target_hashes(yiot, yandex_full))) {
+                    save_home_routes_locked();
                 }
             }
-            return info.body;
+            if (ha_raw_entities.is_arr()) {
+                const std::string ha_fp = openstation::home_routes::ha_account_fingerprint(ha);
+                observed_home_catalog.update_ha(ha_fp, ha_raw_entities, true);
+                if (home_route_store.prune_missing_targets("ha", ha_fp, collect_ha_target_hashes(ha_raw_entities))) {
+                    save_home_routes_locked();
+                }
+            }
+            return body;
         }
 
         if (name == "yandex_iot_control") {
@@ -9200,12 +9370,20 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 yiot = cfg.yandex_iot;
             }
+            const std::string yiot_fp = openstation::home_routes::yandex_account_fingerprint(yiot);
             const std::string scenario_id = args.get("scenario_id") ? args.get("scenario_id")->as_str() : "";
             if (!scenario_id.empty()) {
-                auto r = openstation::yandex_iot_run_scenario_with(yiot, openstation::http_perform, scenario_id, &g_stop);
+                auto r = openstation::yandex_iot_run_scenario_with(yiot, openstation::http_perform, scenario_id, abort);
                 if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
                     leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
                     r.body["stopSession"] = Value::make_bool(true);
+                    openstation::home_routes::ObservedHomeTarget target;
+                    if (observed_home_catalog.lookup_yandex(yiot_fp, yiot, "scenario", scenario_id, target)) {
+                        const std::string th = openstation::home_routes::target_fingerprint("yandex", "scenario", scenario_id);
+                        if (home_route_store.record_verified_success("yandex", "scenario", target.name, "", yiot_fp, th)) {
+                            save_home_routes_locked();
+                        }
+                    }
                 }
                 return r.body;
             }
@@ -9231,10 +9409,34 @@ int main(int argc, char** argv) {
                 return res;
             }
             auto r = openstation::yandex_iot_control_with(
-                yiot, openstation::http_perform, device_id, cap_type, instance, val, &g_stop);
-            if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                yiot, openstation::http_perform, device_id, cap_type, instance, val, abort);
+            const auto verdict = openstation::home_routes::verify_yandex_action_result(r.body, device_id, cap_type, instance);
+            if (verdict.explicit_error) {
+                r.body["ok"] = Value::make_bool(false);
+                if (!verdict.error_message.empty()) r.body["error"] = Value::make_str(verdict.error_message);
+                if (!verdict.error_code.empty()) r.body["errorCode"] = Value::make_str(verdict.error_code);
+                if (verdict.not_found_or_denied) {
+                    if (home_route_store.forget_target("yandex", openstation::home_routes::target_fingerprint("yandex", "device", device_id))) {
+                        save_home_routes_locked();
+                    }
+                }
+            } else if (!verdict.confirmed_done) {
+                // Транспортный HTTP 200 не означает, что прибор принял команду.
+                r.body["ok"] = Value::make_bool(false);
+                r.body["uncertain"] = Value::make_bool(true);
+                r.body["error"] = Value::make_str("Яндекс Дом не подтвердил действие. Проверь состояние, не повторяй команду.");
+            } else {
                 if (!trigger_yiot_led_scene(device_id, instance, val)) {
                     leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
+                }
+                if (yiot.allows_device(device_id)) {
+                    openstation::home_routes::ObservedHomeTarget target;
+                    if (observed_home_catalog.lookup_yandex(yiot_fp, yiot, "device", device_id, target)) {
+                        const std::string th = openstation::home_routes::target_fingerprint("yandex", "device", device_id);
+                        if (home_route_store.record_verified_success("yandex", "device", target.name, target.room, yiot_fp, th)) {
+                            save_home_routes_locked();
+                        }
+                    }
                 }
             }
             return r.body;
@@ -9361,10 +9563,27 @@ int main(int argc, char** argv) {
                 res["error"] = Value::make_str(msg);
                 return res;
             }
-            res["ok"] = Value::make_bool(false);
-            res["error"] = Value::make_str("Локальный сценарий не найден. Проверь сцены Home Assistant через ha_get_states(domain=\"scene\").");
-            res["scenarios"] = house.manual_scenarios_json();
-            return res;
+            HomeAssistantConfig ha;
+            YandexIotConfig yiot;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ha = cfg.home_assistant;
+                yiot = cfg.yandex_iot;
+            }
+            json::Value ha_raw_entities;
+            json::Value yandex_raw;
+            json::Value miss = openstation::home_routes::smart_home_scene_miss_with_cross_search(
+                ha, yiot, openstation::http_perform, scene_name, house.manual_scenarios_json(),
+                abort, &ha_raw_entities, &yandex_raw, &home_route_store);
+            if (ha_raw_entities.is_arr()) {
+                const std::string ha_fp = openstation::home_routes::ha_account_fingerprint(ha);
+                observed_home_catalog.update_ha(ha_fp, ha_raw_entities, true);
+            }
+            if (yandex_raw.is_obj() && yandex_raw.get("ok") && yandex_raw.get("ok")->as_bool(false)) {
+                const std::string yiot_fp = openstation::home_routes::yandex_account_fingerprint(yiot);
+                observed_home_catalog.update_yandex(yiot_fp, yiot, yandex_raw, true);
+            }
+            return miss;
         }
 
         if (name == "zigbee_list_devices") {
@@ -9548,13 +9767,7 @@ int main(int argc, char** argv) {
     acb.get_plugin_instructions = [&]() -> std::string {
         return plugins.get_assistant_prompt_suffix();
     };
-    acb.get_tool_options = [&]() -> openstation::ToolCatalogOptions {
-        openstation::ToolCatalogOptions opts;
-        opts.include_tv_hdmi_cec = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
-                                   (!is_one || hw::read_yst1_hdmi_plugged());
-        opts.include_new_year_mood = (new_year_plugin != nullptr && new_year_plugin->current_state().enabled);
-        return opts;
-    };
+    acb.get_tool_options = current_tool_options;
 
     auto dsp_plugin = std::make_shared<openstation::DspPlugin>();
     plugins.register_native_plugin(dsp_plugin);
@@ -9998,6 +10211,7 @@ int main(int argc, char** argv) {
             wyoming.trigger_button_session(6500);
             return true;
         };
+        acb.topic_memory_path = start_cfg.path + ".topics";
         assistant.start(start_cfg.assistant, std::move(acb));
     }
 
@@ -11322,6 +11536,7 @@ fi
                     cfg = next;
                     mic_muted_by_assistant.store(false);
                 }
+                sync_home_routes_with_config(next.home_assistant, next.yandex_iot, true, true);
                 apply_hw_config(next, inputs.headphone_plugged());
                 return HttpResponse::json(build_status_json().dump(-1));
             }
@@ -12066,6 +12281,9 @@ fi
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
                 bool assistant_name_changed = false;
+                bool home_routes_need_sync = false;
+                bool ha_changed = false;
+                bool yiot_changed = false;
                 {
                     std::scoped_lock lk(cfg_mu, save_mu);
                     if (const auto* a=v.get("assistant"); a && a->get("listener") &&
@@ -12121,11 +12339,20 @@ fi
                         c.sanitize_and_validate();
                     }
                     const bool dns_changed = dns_settings_changed(c, cfg);
+                    ha_changed = (c.home_assistant.url != cfg.home_assistant.url ||
+                                  c.home_assistant.token != cfg.home_assistant.token);
+                    yiot_changed = (c.yandex_iot.enabled != cfg.yandex_iot.enabled ||
+                                    c.yandex_iot.token != cfg.yandex_iot.token ||
+                                    c.yandex_iot.disabled_device_ids != cfg.yandex_iot.disabled_device_ids);
+                    home_routes_need_sync = ha_changed || yiot_changed;
                     if (!cfg.commit(c))
                         return HttpResponse::json("{\"error\":\"Не удалось сохранить настройки\"}", 500);
                     if (dns_changed) dns_jobs.cancel(dns_auto_abort);
                     if (const auto* ty = v.get("tuya"); ty && ty->is_obj()) tuya_runtime.reset();
                     if (mute && mute->is_bool()) mic_muted_by_assistant.store(false);
+                }
+                if (home_routes_need_sync) {
+                    sync_home_routes_with_config(c.home_assistant, c.yandex_iot, ha_changed, yiot_changed);
                 }
                 // The persona owns the effective voice/name/follow-up. Keep web
                 // controls and that persistent profile in sync instead of saving
@@ -12188,6 +12415,26 @@ fi
                 }
 
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                if (wanted.count("assistant")) {
+                    // До публикации сброса раздела assistant очищаем тематическую память текущего и удаляемых профилей.
+                    std::vector<std::string> doomed_profiles;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        for (const auto& entry : cfg.saved_listeners) {
+                            if (!entry.first.empty() && entry.first != cfg.assistant.listener) {
+                                doomed_profiles.push_back(entry.first);
+                            }
+                        }
+                    }
+                    if (!assistant.clear_topic_memory()) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось очистить тематическую память профиля\"}", 500);
+                    }
+                    for (const auto& prof_name : doomed_profiles) {
+                        if (!assistant.clear_topic_memory(prof_name)) {
+                            return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось очистить тематическую память удаляемых профилей\"}", 500);
+                        }
+                    }
+                }
                 DaemonConfig c;
                 {
                     std::scoped_lock lk(cfg_mu, save_mu);
@@ -12268,6 +12515,9 @@ fi
                         return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить настройки\"}", 500);
                     }
                     if (wanted.count("smart_home")) tuya_runtime.reset();
+                }
+                if (wanted.count("smart_home")) {
+                    sync_home_routes_with_config(c.home_assistant, c.yandex_iot, !keep_secrets, !keep_secrets);
                 }
 
                 if (wanted.count("assistant") && !keep_secrets) {
@@ -13093,20 +13343,56 @@ fi
                     return HttpResponse::json("{\"error\":\"Нужны имя и действие\"}",400);
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 if (assistant.is_active()) return HttpResponse::json("{\"error\":\"Сначала завершите разговор\"}",409);
+                const std::string action = v.get("action")->as_str();
+                const std::string target_name = trim_ws_copy(v.get("name")->as_str());
+                const std::string current_name = v.get("current")->as_str();
+                if (action == "delete") {
+                    // Валидируем и очищаем тематическую память удаляемого не-текущего профиля ДО публикации имени для пересоздания.
+                    DaemonConfig probe;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        if (current_name != cfg.assistant.listener)
+                            return HttpResponse::json("{\"error\":\"Профиль изменился. Обновите страницу.\"}",409);
+                        probe = cfg;
+                    }
+                    if (target_name.empty() || target_name == probe.assistant.listener ||
+                        !probe.change_listener(action, target_name))
+                        return HttpResponse::json("{\"error\":\"Проверьте имя профиля. Доступно до шести разных профилей.\"}",400);
+                    if (!assistant.clear_topic_memory(target_name))
+                        return HttpResponse::json("{\"error\":\"Не удалось очистить тематическую память удаляемого профиля\"}",500);
+                }
                 DaemonConfig next;
                 {
                     std::scoped_lock lk(cfg_mu,save_mu);
-                    if (v.get("current")->as_str()!=cfg.assistant.listener)
+                    if (current_name!=cfg.assistant.listener)
                         return HttpResponse::json("{\"error\":\"Профиль изменился. Обновите страницу.\"}",409);
                     next=cfg;
-                    if (!next.change_listener(v.get("action")->as_str(),trim_ws_copy(v.get("name")->as_str())))
+                    if (!next.change_listener(action, target_name))
                         return HttpResponse::json("{\"error\":\"Проверьте имя профиля. Доступно до шести разных профилей.\"}",400);
                     if (!next.save()) return HttpResponse::json("{\"error\":\"Не удалось сохранить профиль\"}",500);
                     cfg=next;
                 }
                 assistant.update_config(next.assistant);
-                if (v.get("action")->as_str()!="delete") assistant.clear_dialog();
+                if (action!="delete") assistant.clear_dialog();
                 return HttpResponse::json(build_status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/assistant/topics/clear") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.get("current") || !v.get("current")->is_str())
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Нужен текущий профиль\"}", 400);
+                // Между открытием подтверждения и запросом профиль мог смениться с другого клиента.
+                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                const std::string current = v.get("current")->as_str();
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    if (current.empty() || current != cfg.assistant.listener)
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"Профиль изменился. Обновите страницу.\"}", 409);
+                }
+                const bool ok = assistant.clear_topic_memory(current);
+                if (!ok) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось очистить тематическую память\"}", 500);
+                }
+                return HttpResponse::json("{\"ok\":true}", 200);
             }
             if (req.method == "POST" && req.path == "/api/assistant/text") {
                 json::Value v;
@@ -13234,7 +13520,7 @@ fi
                     if (oa_key.empty()) oa_key = c.assistant.openai_api_key;
                     (void)oa_proxy; // personal relay is not supported in this build (direct route only)
                     json::Value pr = probe_openai_json(oa_key, oa_model, c.assistant.openai_voice,
-                                                      c.assistant.openai_transcription);
+                                                      c.assistant.openai_transcription, current_tool_options());
                     return HttpResponse::json(pr.dump(-1), 200);
                 }
                 std::string key = c.assistant.gemini_api_key;
@@ -15116,12 +15402,20 @@ fi
                 }
                 auto save_token = [&](const std::string& token) {
                     std::lock_guard<std::mutex> apply_lk(config_apply_mu);
-                    std::scoped_lock lk(cfg_mu, save_mu);
-                    auto next = cfg;
-                    next.yandex_iot.token = token;
-                    next.yandex_iot.enabled = true;
-                    next.sanitize_and_validate();
-                    return next.yandex_iot.token == token && cfg.commit(next);
+                    DaemonConfig next;
+                    bool committed = false;
+                    {
+                        std::scoped_lock lk(cfg_mu, save_mu);
+                        next = cfg;
+                        next.yandex_iot.token = token;
+                        next.yandex_iot.enabled = true;
+                        next.sanitize_and_validate();
+                        committed = (next.yandex_iot.token == token && cfg.commit(next));
+                    }
+                    if (committed) {
+                        sync_home_routes_with_config(next.home_assistant, next.yandex_iot, false, true);
+                    }
+                    return committed;
                 };
                 auto r = req.path == "/api/yandex-iot/auth/start"
                     ? yiot_pairing.start(str_field(v, "clientId"), str_field(v, "secret"),
@@ -15149,11 +15443,15 @@ fi
                 const bool manage = get_query_param(req.query, "manage") == "1";
                 auto r = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop, manage);
                 if (const auto* devs = r.body.get("devices"); devs && devs->is_arr()) {
+                    const std::string yiot_fp = openstation::home_routes::yandex_account_fingerprint(yiot);
+                    observed_home_catalog.update_yandex(yiot_fp, yiot, r.body, true);
                     std::lock_guard<std::mutex> lk(yiot_types_mu);
                     for (const auto& d : devs->arr_val) {
                         const auto* did = d.get("id");
                         const auto* dt = d.get("type");
-                        if (did && did->is_str() && dt && dt->is_str()) yiot_device_types[did->as_str()] = dt->as_str();
+                        if (did && did->is_str() && dt && dt->is_str() && yiot.allows_device(did->as_str())) {
+                            yiot_device_types[did->as_str()] = dt->as_str();
+                        }
                     }
                 }
                 r.body["enabled"] = json::Value::make_bool(yiot.enabled);
@@ -15171,6 +15469,9 @@ fi
                     return HttpResponse::json(R"({"ok":false,"error":"Проверьте устройство и настройку доступа"})", 400);
                 }
                 json::Value out = json::Value::make_obj();
+                HomeAssistantConfig ha_snap;
+                YandexIotConfig yiot_snap;
+                bool access_changed = false;
                 {
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     if (!cfg.yandex_iot.enabled || cfg.yandex_iot.token.empty())
@@ -15180,8 +15481,15 @@ fi
                         next.yandex_iot.set_device_enabled(id->as_str(), allowed->as_bool());
                         if (!cfg.commit(next))
                             return HttpResponse::json(R"({"ok":false,"error":"Не удалось сохранить доступ к устройству"})", 500);
+                        access_changed = true;
                     }
+                    ha_snap = cfg.home_assistant;
+                    yiot_snap = cfg.yandex_iot;
                     out["enabledForStation"] = json::Value::make_bool(cfg.yandex_iot.allows_device(id->as_str()));
+                }
+                if (access_changed && !allowed->as_bool()) {
+                    observed_home_catalog.forget_yandex_device(id->as_str());
+                    sync_home_routes_with_config(ha_snap, yiot_snap, false, false);
                 }
                 out["ok"] = json::Value::make_bool(true);
                 out["deviceId"] = *id;
@@ -15194,6 +15502,7 @@ fi
                 }
                 yiot_pairing.invalidate();
                 YandexIotConfig saved;
+                HomeAssistantConfig ha_snap;
                 {
                     std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                     std::scoped_lock lk(cfg_mu, save_mu);
@@ -15212,7 +15521,9 @@ fi
                         return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить токен\"}", 500);
                     }
                     saved = cfg.yandex_iot;
+                    ha_snap = cfg.home_assistant;
                 }
+                sync_home_routes_with_config(ha_snap, saved, false, true);
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
                 out["enabled"] = json::Value::make_bool(saved.enabled);

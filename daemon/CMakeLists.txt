@@ -89,6 +89,8 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/assistant/giga_ezh_spotter.cpp
         src/assistant/giga_am_asr.cpp
         src/assistant/silero_barge_vad.cpp
+        src/assistant/caller_voice.cpp
+        src/assistant/topic_memory.cpp
         src/assistant/wake_word.cpp
         src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
@@ -398,6 +400,9 @@ if(OPENSTATION_BUILD_TESTS)
     openstation_add_test(live_event_gemini_parser_test tests/live_event_gemini_parser_test.cpp
         src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)
     openstation_add_test(openai_realtime_test tests/openai_realtime_test.cpp src/assistant/openai_realtime.cpp)
+    openstation_add_test(caller_voice_test tests/caller_voice_test.cpp src/assistant/caller_voice.cpp)
+    openstation_add_test(topic_memory_test tests/topic_memory_test.cpp src/assistant/topic_memory.cpp)
+    openstation_add_test(topic_session_test tests/topic_session_test.cpp src/assistant/topic_memory.cpp)
     openstation_add_test(openai_live_test tests/openai_live_test.cpp src/assistant/openai_live.cpp)
     openstation_add_test(yandex_iot_access_test tests/yandex_iot_access_test.cpp src/config.cpp)
     openstation_add_test(golden_setup tests/tools/dump_legacy_setup.cpp src/assistant/assistant_catalog.cpp)
@@ -626,6 +631,9 @@ if(OPENSTATION_BUILD_TESTS)
         )
         target_link_libraries(agent_runner_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
+        openstation_add_test(home_device_routes_test tests/home_device_routes_test.cpp src/assistant/assistant_catalog.cpp)
+        target_link_libraries(home_device_routes_test PRIVATE mbedcrypto Threads::Threads)
+
         openstation_add_test(chatgpt_oauth_test
             tests/chatgpt_oauth_test.cpp
             src/assistant/chatgpt_oauth.cpp
@@ -649,6 +657,7 @@ if(OPENSTATION_BUILD_TESTS)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT OPENSTATION_PLATFORM_MIDI)
             openstation_add_test(chatgpt_manager_test tests/chatgpt_manager_probe.cpp
                 src/assistant/assistant_manager.cpp src/assistant/assistant_catalog.cpp
+                src/assistant/caller_voice.cpp src/assistant/topic_memory.cpp
                 src/assistant/chatgpt_standby.cpp src/assistant/openai_live.cpp src/assistant/openai_realtime.cpp
                 src/assistant/gemini_live_parser.cpp src/assistant/wake_word.cpp src/assistant/giga_am_asr.cpp
                 src/assistant/giga_ezh_spotter.cpp src/assistant/silero_barge_vad.cpp src/assistant/offline_asr.cpp src/assistant/agent_runner.cpp
@@ -656,7 +665,7 @@ if(OPENSTATION_BUILD_TESTS)
                 src/net/web_tools.cpp src/config.cpp src/assistant/chatgpt_oauth.cpp src/system/station_helpers.cpp)
             target_include_directories(chatgpt_manager_test PRIVATE third_party/onnxruntime)
             target_link_libraries(chatgpt_manager_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads ${CMAKE_DL_LIBS})
-            set_tests_properties(chatgpt_manager_test PROPERTIES TIMEOUT 60)
+            set_tests_properties(chatgpt_manager_test PROPERTIES TIMEOUT 90)
         endif()
 
         openstation_add_test(smart_barge_vad_test

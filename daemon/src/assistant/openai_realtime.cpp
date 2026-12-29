@@ -687,40 +687,102 @@ std::string Session::next_event_id() {
     return params_.event_id_prefix + "_" + std::to_string(++evt_seq_);
 }
 
+static std::string voice_direction(const SessionParams& params);
+
+// Формирует базовую инструкцию сессии из системного промпта и пресета манеры речи.
+static std::string base_instructions(const SessionParams& params) {
+    return params.instructions + voice_direction(params);
+}
+
+// Собирает per-response инструкцию из базовой инструкции, манеры речи и непустой сводки темы.
+static std::string build_response_instructions(const SessionParams& params, const std::string& topic_summary) {
+    if (topic_summary.empty()) return {};
+    std::string out = base_instructions(params);
+    if (out.empty()) return topic_summary;
+    if (topic_summary.front() != '\n') {
+        if (out.back() != '\n') out += "\n\n";
+        else if (out.size() < 2 || out[out.size() - 2] != '\n') out += '\n';
+    }
+    out += topic_summary;
+    return out;
+}
+
+// Сбрасывает активный и отложенный тематический контекст текущей сессии.
+void Session::clear_topic_context() {
+    active_topic_context_.clear();
+    deferred_topic_context_.clear();
+}
+
+// Запрашивает контекст одной темы у callback для непустой финальной фразы пользователя.
+std::string Session::resolve_topic_context(const std::string& user_text) const {
+    if (!params_.topic_context) return {};
+    const std::string clean = trim_ws(user_text);
+    if (clean.empty()) return {};
+    const std::string summary = params_.topic_context(clean);
+    return trim_ws(summary).empty() ? std::string() : summary;
+}
+
 void Session::send_create(std::vector<std::string>& tx) {
     last_create_evt_ = next_event_id();
-    append(make_event("response.create", last_create_evt_), tx);
+    Value msg = make_event("response.create", last_create_evt_);
+    if (!active_topic_context_.empty()) {
+        Value resp = Value::make_obj();
+        resp["instructions"] = Value::make_str(build_response_instructions(params_, active_topic_context_));
+        msg["response"] = std::move(resp);
+    }
+    append(std::move(msg), tx);
     awaiting_created_ = true;
 }
 
-void Session::request_response(std::vector<std::string>& tx) {
+// Отправляет response.create сразу или откладывает его до завершения активного ответа или инструментов.
+// topic_context привязывается к этому ходу; watchdog_anchor_ms ограничивает response watchdog при старте сразу.
+void Session::request_response(std::vector<std::string>& tx, std::string topic_context,
+                               int64_t watchdog_anchor_ms) {
     // While a response (or its tool round) is still running the create would be rejected
     // with conversation_already_has_active_response: defer it to response.done / the outputs.
     if (response_active_ || tools_pending()) {
         defer_create_ = true;
+        deferred_topic_context_ = std::move(topic_context);
         return;
     }
+    active_topic_context_ = std::move(topic_context);
+    deferred_topic_context_.clear();
+    response_watchdog_cap_ms_ = watchdog_anchor_ms;
     send_create(tx);
     response_active_ = true;
     ++create_seq_;
-    created_ms_ = 0;  // stamped by take_due; response.created sets the precise time
+    created_ms_ = watchdog_anchor_ms;  // 0 stamped by take_due; response.created sets the precise time
 }
 
-void Session::discard_gated_input(std::vector<std::string>& tx) {
-    if (!transcript_gate_) return;
-    if (!gated_item_id_.empty()) {
+// Отправляет отложенный response.create с его сохранённым тематическим контекстом и меткой created_ms.
+void Session::flush_deferred_create(int64_t created_ms, std::vector<std::string>& tx) {
+    if (!defer_create_) return;
+    defer_create_ = false;
+    active_topic_context_ = std::move(deferred_topic_context_);
+    deferred_topic_context_.clear();
+    response_watchdog_cap_ms_ = 0;
+    send_create(tx);
+    response_active_ = true;
+    ++create_seq_;
+    created_ms_ = created_ms;
+}
+
+// Удаляет или ставит в очередь удаления незапущенный голосовой ввод, ожидающий ASR до response.create.
+void Session::discard_pending_input(std::vector<std::string>& tx) {
+    if (transcript_wait_ == TranscriptWait::None) return;
+    if (!pending_transcript_item_id_.empty()) {
         Value del = make_event("conversation.item.delete", next_event_id());
-        del["item_id"] = Value::make_str(gated_item_id_);
+        del["item_id"] = Value::make_str(pending_transcript_item_id_);
         append(std::move(del), tx);
-        dropped_user_item_id_ = gated_item_id_;
+        dropped_user_item_id_ = pending_transcript_item_id_;
     } else if (!awaiting_input_commit_.empty()) {
         discarded_commits_.push_back(awaiting_input_commit_);
     }
     awaiting_input_commit_.clear();
     transcript_done_ = true;
-    transcript_gate_ = false;
-    gated_item_id_.clear();
-    gate_commit_ms_ = 0;
+    transcript_wait_ = TranscriptWait::None;
+    pending_transcript_item_id_.clear();
+    wait_commit_ms_ = 0;
 }
 
 std::vector<live::LiveEvent> Session::resolve_transcript_gate(const std::string& transcript, int64_t /*now_ms*/,
@@ -739,7 +801,7 @@ std::vector<live::LiveEvent> Session::resolve_transcript_gate(const std::string&
     if (!reason.empty()) {
         // The item is already in the conversation: remove it so the model never sees its own
         // words as a user turn, and hand the turn back without a response.
-        discard_gated_input(tx);
+        discard_pending_input(tx);
         last_error_detail_ = "turn dropped (" + scrub_secrets(reason) + ")";
         live::LiveEvent ev;
         ev.kind = Kind::TurnDropped;
@@ -752,13 +814,14 @@ std::vector<live::LiveEvent> Session::resolve_transcript_gate(const std::string&
             ev.text = text;
             ev.user_text_is_late = true;
             ev.user_text_final = true;  // replaces the withheld deltas (never emitted)
-            ev.item_id = gated_item_id_;
+            ev.item_id = pending_transcript_item_id_;
             out.push_back(std::move(ev));
         }
-        transcript_gate_ = false;
-        gated_item_id_.clear();
-        gate_commit_ms_ = 0;
-        request_response(tx);
+        transcript_wait_ = TranscriptWait::None;
+        pending_transcript_item_id_.clear();
+        wait_commit_ms_ = 0;
+        std::string topic_ctx = resolve_topic_context(text);
+        request_response(tx, std::move(topic_ctx));
     }
     return out;
 }
@@ -802,7 +865,7 @@ std::string Session::session_update(int64_t expires_at) {
 json::Value Session::build_session_update() const {
     Value session = Value::make_obj();
     session["type"] = Value::make_str("realtime");
-    session["instructions"] = Value::make_str(params_.instructions + voice_direction(params_));
+    session["instructions"] = Value::make_str(base_instructions(params_));
     Value modalities = Value::make_arr();
     modalities.push(Value::make_str("audio"));
     session["output_modalities"] = std::move(modalities);
@@ -969,13 +1032,9 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
             cancel_pending_ = false;
             pending_calls_.clear();
             done_with_calls_ms_ = 0;
-            if (defer_create_) {
-                defer_create_ = false;
-                send_create(tx);
-                response_active_ = true;
-                ++create_seq_;
-                created_ms_ = now_ms;
-            }
+            active_topic_context_.clear();
+            response_watchdog_cap_ms_ = 0;
+            flush_deferred_create(now_ms, tx);
         } else if (!ours && !id.empty() && id == response_id_) {
             // Cancelled by the server itself (server_vad / policy): the current response is over.
             response_active_ = false;
@@ -983,6 +1042,8 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
             cancel_pending_ = false;
             pending_calls_.clear();
             done_with_calls_ms_ = 0;
+            active_topic_context_.clear();
+            response_watchdog_cap_ms_ = 0;
             last_error_detail_ = "response.done{cancelled} for the current response without a client cancel";
         } else {
             last_error_detail_ = "ignored response.done{cancelled} of a superseded response id=" + id;
@@ -1010,6 +1071,8 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
     if (status != "completed" && !interrupted_completion) {
         pending_calls_.clear();
         done_with_calls_ms_ = 0;
+        active_topic_context_.clear();
+        response_watchdog_cap_ms_ = 0;
         std::string detail = status.empty() ? "unknown" : status;
         if (const Value* sd = response.get("status_details"); sd && sd->is_obj()) {
             if (const Value* e = sd->get("error"); e && e->is_obj()) {
@@ -1033,15 +1096,14 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
         // The one response.create of this tool round is sent after the outputs.
         done_with_calls_ms_ = now_ms;
         defer_create_ = false;
+        deferred_topic_context_.clear();
+        response_watchdog_cap_ms_ = 0;
         return out;
     }
-    if (defer_create_) {
-        defer_create_ = false;
-        send_create(tx);
-        response_active_ = true;
-        ++create_seq_;
-        created_ms_ = now_ms;
-    }
+    // Ответ завершён без новых вызовов инструментов: сбрасываем тему до возможного запуска отложенного хода.
+    active_topic_context_.clear();
+    response_watchdog_cap_ms_ = 0;
+    flush_deferred_create(now_ms, tx);
     // A racing completion of the cancelled reply must not close the new user's
     // turn or overwrite its activity boundary on the host.
     if (!interrupted_completion) {
@@ -1099,7 +1161,7 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
         committed_user_item_id_ = item_id;
         awaiting_input_commit_.clear();
         transcript_done_ = !params_.transcription;
-        if (transcript_gate_) gated_item_id_ = committed_user_item_id_;
+        if (transcript_wait_ != TranscriptWait::None) pending_transcript_item_id_ = committed_user_item_id_;
         return out;
     }
 
@@ -1109,7 +1171,7 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
         if (id.empty() || finished_responses_.count(id) || !started_responses_.insert(id).second)
             return out;
         response_id_ = id;
-        created_ms_ = now_ms;
+        created_ms_ = response_watchdog_cap_ms_ != 0 ? std::min(now_ms, response_watchdog_cap_ms_) : now_ms;
         bool already_cancelled = false;
         if (cancel_pending_) {
             if (!cancelled_id_.empty()) {
@@ -1201,7 +1263,7 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
     if (type == "conversation.item.input_audio_transcription.delta") {
         const std::string delta = str_field(msg, "delta");
         if (delta.empty()) return out;
-        if (transcript_gate_) return out; // Only the final transcript may pass the echo check.
+        if (transcript_wait_ == TranscriptWait::EchoGate) return out; // Only the final transcript may pass the echo check.
         live::LiveEvent ev;
         ev.kind = Kind::UserTextDelta;
         ev.text = delta;
@@ -1214,9 +1276,28 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
     if (type == "conversation.item.input_audio_transcription.completed") {
         transcript_done_ = true;
         const std::string transcript = str_field(msg, "transcript");
-        if (transcript_gate_) {
+        if (transcript_wait_ == TranscriptWait::EchoGate) {
             auto resolved = resolve_transcript_gate(transcript, now_ms, tx);
             out.insert(out.end(), std::make_move_iterator(resolved.begin()), std::make_move_iterator(resolved.end()));
+            return out;
+        }
+        if (transcript_wait_ == TranscriptWait::TopicOnly) {
+            const std::string clean = trim_ws(transcript);
+            if (!clean.empty()) {
+                live::LiveEvent ev;
+                ev.kind = Kind::UserTextDelta;
+                ev.text = transcript;
+                ev.user_text_is_late = true;
+                ev.user_text_final = true;  // the whole item: replaces the streamed deltas
+                ev.item_id = committed_user_item_id_;
+                out.push_back(std::move(ev));
+            }
+            const int64_t anchor_ms = wait_commit_ms_;
+            transcript_wait_ = TranscriptWait::None;
+            pending_transcript_item_id_.clear();
+            wait_commit_ms_ = 0;
+            std::string topic_ctx = clean.empty() ? std::string() : resolve_topic_context(clean);
+            request_response(tx, std::move(topic_ctx), anchor_ms);
             return out;
         }
         if (transcript.empty()) return out;
@@ -1234,10 +1315,17 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
         if (const Value* e = msg.get("error"); e && e->is_obj()) {
             last_error_detail_ = "input transcription failed: " + error_detail(*e);
         }
-        if (transcript_gate_) {
+        if (transcript_wait_ == TranscriptWait::EchoGate) {
             // Without a complete transcript there is no evidence this was the user.
             auto dropped = resolve_transcript_gate("", now_ms, tx);
             out.insert(out.end(), dropped.begin(), dropped.end());
+        } else if (transcript_wait_ == TranscriptWait::TopicOnly) {
+            // Сбой ASR на негейтированной реплике: сразу переходим к ответу без контекста темы.
+            const int64_t anchor_ms = wait_commit_ms_;
+            transcript_wait_ = TranscriptWait::None;
+            pending_transcript_item_id_.clear();
+            wait_commit_ms_ = 0;
+            request_response(tx, {}, anchor_ms);
         }
         return out;
     }
@@ -1296,9 +1384,23 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
                 discarded_commits_.erase(abandoned);
             } else if (event_id == awaiting_input_commit_) {
                 awaiting_input_commit_.clear();
-                if (transcript_gate_) {
+                if (transcript_wait_ == TranscriptWait::EchoGate) {
                     auto dropped = resolve_transcript_gate("", now_ms, tx);
                     out.insert(out.end(), dropped.begin(), dropped.end());
+                } else if (transcript_wait_ == TranscriptWait::TopicOnly) {
+                    // Коммит отклонён сервером: нового пользовательского элемента нет, response.create не шлём.
+                    transcript_done_ = true;
+                    transcript_wait_ = TranscriptWait::None;
+                    pending_transcript_item_id_.clear();
+                    wait_commit_ms_ = 0;
+                    if (!response_active_ && !tools_pending()) {
+                        active_topic_context_.clear();
+                        response_watchdog_cap_ms_ = 0;
+                    }
+                    live::LiveEvent dropped;
+                    dropped.kind = Kind::TurnDropped;
+                    dropped.text = "input commit rejected";
+                    out.push_back(std::move(dropped));
                 }
             }
         }
@@ -1311,27 +1413,32 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
                 response_active_ = false;
                 awaiting_created_ = false;
                 cancel_pending_ = false;
-                if (defer_create_) {
-                    defer_create_ = false;
-                    send_create(tx);
-                    response_active_ = true;
-                    ++create_seq_;
-                    created_ms_ = 0;  // stamped by take_due
-                }
+                active_topic_context_.clear();
+                response_watchdog_cap_ms_ = 0;
+                flush_deferred_create(0, tx);
             } else {
                 last_error_detail_ = "response_cancel_not_active for an older cancel (event_id=" +
                                      str_field(*e, "event_id") + ")";
             }
         } else if (code == "conversation_already_has_active_response") {
             // Our bookkeeping lost a response: wait for its done, then send the deferred create.
+            const bool ours_create = !last_create_evt_.empty() && str_field(*e, "event_id") == last_create_evt_;
+            if (!defer_create_ && ours_create && !active_topic_context_.empty()) {
+                deferred_topic_context_ = std::move(active_topic_context_);
+            }
             response_active_ = true;
             defer_create_ = true;
+            active_topic_context_.clear();
+            response_watchdog_cap_ms_ = 0;
         } else if (!last_create_evt_.empty() && str_field(*e, "event_id") == last_create_evt_) {
             // The server rejected our response.create (rate limit, server error): no
             // response.created/done will ever come, so the bookkeeping must not wait for one.
             response_active_ = false;
             awaiting_created_ = false;
             defer_create_ = false;
+            active_topic_context_.clear();
+            deferred_topic_context_.clear();
+            response_watchdog_cap_ms_ = 0;
             created_ms_ = 0;
             last_create_evt_.clear();
             last_error_detail_ += " (in reply to our response.create)";
@@ -1377,13 +1484,24 @@ std::vector<live::LiveEvent> Session::take_due(int64_t now_ms, std::vector<std::
     if (cancel_pending_ && cancel_ms_ == 0) cancel_ms_ = now_ms;
     if (response_active_ && created_ms_ == 0) created_ms_ = now_ms;
 
-    if (transcript_gate_) {
-        if (gate_commit_ms_ == 0) gate_commit_ms_ = now_ms;
-        if (now_ms - gate_commit_ms_ >= kTranscriptGateMs) {
+    if (transcript_wait_ == TranscriptWait::EchoGate) {
+        if (wait_commit_ms_ == 0) wait_commit_ms_ = now_ms;
+        if (now_ms - wait_commit_ms_ >= kTranscriptGateMs) {
             // Fail closed: a late/failed transcription must never answer our own echo.
             auto dropped = resolve_transcript_gate("", now_ms, tx);
             for (auto& ev : dropped) if (ev.kind == Kind::TurnDropped) ev.text = "transcription timeout";
             out.insert(out.end(), dropped.begin(), dropped.end());
+        }
+    } else if (transcript_wait_ == TranscriptWait::TopicOnly) {
+        if (wait_commit_ms_ == 0) wait_commit_ms_ = now_ms;
+        if (now_ms - wait_commit_ms_ >= kTopicTranscriptWaitMs) {
+            // Fail open без контекста темы: не задерживаем ответ и не продлеваем response watchdog.
+            const int64_t anchor_ms = wait_commit_ms_;
+            transcript_wait_ = TranscriptWait::None;
+            pending_transcript_item_id_.clear();
+            wait_commit_ms_ = 0;
+            last_error_detail_ = "topic transcript wait timed out; continuing without topic context";
+            request_response(tx, {}, anchor_ms);
         }
     }
 
@@ -1402,13 +1520,9 @@ std::vector<live::LiveEvent> Session::take_due(int64_t now_ms, std::vector<std::
         awaiting_created_ = false;
         cancel_pending_ = false;
         last_error_detail_ = "cancel watchdog: no response.done{cancelled} within 2000 ms; resynchronised";
-        if (defer_create_) {
-            defer_create_ = false;
-            send_create(tx);
-            response_active_ = true;
-            ++create_seq_;
-            created_ms_ = now_ms;
-        }
+        active_topic_context_.clear();
+        response_watchdog_cap_ms_ = 0;
+        flush_deferred_create(now_ms, tx);
     }
 
     if (response_active_ && !cancel_pending_ && created_ms_ != 0 &&
@@ -1454,8 +1568,8 @@ bool Session::end_turn(std::vector<std::string>& tx, bool gate_on_transcript) {
     if (!appended_ || appended_ms_ < 100) return false;
     // A replacement voice turn must still pass the echo check even if the
     // previous one has not received its final transcript yet.
-    gate_on_transcript = gate_on_transcript || transcript_gate_;
-    discard_gated_input(tx);
+    gate_on_transcript = gate_on_transcript || (transcript_wait_ == TranscriptWait::EchoGate);
+    discard_pending_input(tx);
     awaiting_input_commit_ = next_event_id();
     append(make_event("input_audio_buffer.commit", awaiting_input_commit_), tx);
     transcript_done_ = !params_.transcription;
@@ -1464,13 +1578,21 @@ bool Session::end_turn(std::vector<std::string>& tx, bool gate_on_transcript) {
     if (gate_on_transcript && params_.transcription) {
         // A turn that interrupted a reply may be the station hearing that reply: let the
         // server transcribe it first (resolve_transcript_gate decides), no create yet.
-        transcript_gate_ = true;
-        gated_item_id_.clear();
-        gate_commit_ms_ = 0;  // stamped by take_due
+        transcript_wait_ = TranscriptWait::EchoGate;
+        pending_transcript_item_id_.clear();
+        wait_commit_ms_ = 0;  // stamped by take_due
         ++diag_.gated_turns;
         return true;
     }
-    request_response(tx);
+    if (params_.topic_context && params_.transcription && params_.turn_mode != "server_vad") {
+        // Первая/негейтированная реплика в ручном режиме коротко ждёт финальный ASR для выбора темы.
+        transcript_wait_ = TranscriptWait::TopicOnly;
+        pending_transcript_item_id_.clear();
+        wait_commit_ms_ = 0;  // stamped by take_due
+        return true;
+    }
+    // Без ожидания ASR прошлую тему на новую реплику не переносим.
+    request_response(tx, {});
     return true;
 }
 
@@ -1494,7 +1616,7 @@ void Session::restore_context(const std::vector<ContextTurn>& history, std::vect
 }
 
 void Session::send_text(const std::string& text, std::vector<std::string>& tx) {
-    discard_gated_input(tx);
+    discard_pending_input(tx);
     Value content = Value::make_obj();
     content["type"] = Value::make_str("input_text");
     content["text"] = Value::make_str(text);
@@ -1509,6 +1631,9 @@ void Session::send_text(const std::string& text, std::vector<std::string>& tx) {
     append(std::move(create), tx);
     // The text create covers the waiting user item as well: no second create on done{B}.
     defer_create_ = false;
+    deferred_topic_context_.clear();
+    active_topic_context_ = resolve_topic_context(text);
+    response_watchdog_cap_ms_ = 0;
     transcript_done_ = true;
     send_create(tx);
     response_active_ = true;
@@ -1541,7 +1666,13 @@ void Session::send_tool_results(const std::vector<std::pair<std::string, json::V
     tools_running_ = false;
     // The explicit create below (when any) is the only one for this tool round.
     defer_create_ = false;
-    if (!continue_turn) return;
+    deferred_topic_context_.clear();
+    if (!continue_turn) {
+        active_topic_context_.clear();
+        response_watchdog_cap_ms_ = 0;
+        return;
+    }
+    response_watchdog_cap_ms_ = 0;
     send_create(tx);
     response_active_ = true;
     ++create_seq_;
@@ -1552,7 +1683,7 @@ void Session::on_local_barge_in(uint64_t written_total_48k, uint64_t cur_start_4
                                 std::vector<std::string>& tx, bool has_prev) {
     // Generation can finish well before playback. Truncate that completed reply
     // too, without sending an invalid response.cancel for an inactive response.
-    discard_gated_input(tx);
+    discard_pending_input(tx);
     if (cancel_pending_) return;
     cancel_response(tx);
     if (!response_active_ && ledger_.empty() && prev_ledger_.empty()) return;
@@ -1580,7 +1711,7 @@ void Session::on_local_barge_in(uint64_t written_total_48k, uint64_t cur_start_4
 
 void Session::on_local_barge_in_played(uint64_t cur_played_48k, uint64_t prev_played_48k,
                                        bool has_prev, std::vector<std::string>& tx) {
-    discard_gated_input(tx);
+    discard_pending_input(tx);
     if (cancel_pending_) return;
     cancel_response(tx);
     if (!response_active_ && ledger_.empty() && prev_ledger_.empty()) return;
@@ -1603,15 +1734,23 @@ void Session::clear_input_buffer(std::vector<std::string>& tx) {
     append(make_event("input_audio_buffer.clear", next_event_id()), tx);
     appended_ = false;
     appended_ms_ = 0;
+    if (!response_active_ && !tools_pending()) {
+        active_topic_context_.clear();
+        response_watchdog_cap_ms_ = 0;
+        if (!defer_create_) deferred_topic_context_.clear();
+    }
 }
 
 void Session::cancel_response(std::vector<std::string>& tx) {
     // The server can finish before the user interrupts, while the tool calls
     // are still waiting for ASR or held by the host's transcript gate. The
     // host discards those events on interruption and will send no results.
+    if (!response_active_) discard_pending_input(tx);
     pending_calls_.clear();
     done_with_calls_ms_ = 0;
     tools_running_ = false;
+    active_topic_context_.clear();
+    response_watchdog_cap_ms_ = 0;
     if (!response_active_ || cancel_pending_) return;
     // Before response.created the last ID belongs to an older response.
     // Cancel the active response without naming that stale ID.

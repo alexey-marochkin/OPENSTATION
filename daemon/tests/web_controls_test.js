@@ -401,7 +401,7 @@ function voiceBargeInControls() {
   const document = {activeElement: null}, saves = [];
   const select = value => ({value, addEventListener(event, callback) { this[event] = callback; }});
   const nodes = {
-    astVoiceBargeIn: select("commands"), astVoiceBargeInHint: {}, astVoiceBargeInSensRow: {},
+    astVoiceBargeIn: select("name"), astVoiceBargeInHint: {}, astVoiceBargeInSensRow: {},
     astVoiceBargeInSens: select("medium"), astVoiceBargeInSensHint: {}
   };
   const sync = vm.runInNewContext(fragment("app.js", "function syncVoiceBargeIn(", "function describeDelivery(") +
@@ -413,13 +413,26 @@ function voiceBargeInControls() {
     row: nodes.astVoiceBargeInSensRow, sens: nodes.astVoiceBargeInSens, sensHint: nodes.astVoiceBargeInSensHint};
 }
 
+test("Перебивание: в лаунчере и веб-панели доступны те же режимы и по умолчанию выбран вызов по имени", () => {
+  const web = fragment("index.html", '<select id="astVoiceBargeIn"', "</select>");
+  const kt = "../../launcher/app/src/main/java/com/openstation/launcher/MainActivity.kt";
+  const modes = fragment(kt, "val bargeModes = listOf(", ")");
+  const labels = fragment(kt, "val bargeLabels = arrayOf(", ")");
+  assert.match(web, /value="name" selected>Только по имени</);
+  assert.match(modes, /listOf\("name"/);
+  assert.match(labels, /arrayOf\("Только по имени"/);
+  assert.deepEqual([...modes.matchAll(/"(\w+)"/g)].map(m => m[1]).sort(),
+    [...web.matchAll(/value="(\w+)"/g)].map(m => m[1]).sort());
+});
+
 test("Перебивание: чувствительность доступна только в умном режиме, у каждого режима своя подсказка", () => {
   const {sync, mode, hint, row, sens, sensHint, saves} = voiceBargeInControls();
   assert.equal(row.hidden, true);
   for (const [value, expected] of Object.entries({
+    name: /назовите имя ассистента.*Шум.*разговор.*«стоп».*не прерывают.*другой режим/,
     smart: /Silero VAD.*сохранением начала фразы.*Бытовые шумы.*«стоп», «замолчи», «хватит»/,
     full: /обнаружении речи.*Риск остановки из-за эха/,
-    commands: /Команды остановки.*«Алиса» пока ненадёжно/,
+    commands: /имя ассистента.*«стоп», «замолчи», «хватит»/,
     off: /Голосовые прерывания отключены, включая команды остановки/
   })) {
     sync({voiceBargeInMode: value});
@@ -484,15 +497,19 @@ test("Перебивание: телеметрия учитывает фокус
   sync({voiceBargeIn: false});
   assert.equal(mode.value, "off");
   assert.equal(sens.value, "medium");
+  for (const cfg of [{}, {voiceBargeIn: true}, {voiceBargeInMode: "name", voiceBargeIn: false}]) {
+    sync(cfg);
+    assert.equal(mode.value, "name");
+  }
   sync({voiceBargeInMode: "unknown", voiceBargeInSensitivity: "unknown"});
-  assert.equal(mode.value, "commands");
+  assert.equal(mode.value, "name");
   assert.equal(sens.value, "medium");
 });
 
 test("Перебивание: в настройки ассистента попадают и режим, и выбранная чувствительность", () => {
   const code = fragment("app.js", 'if (want("assistant") && $("astEnabled"))', 'if (want("assistantMode")');
   const nodes = {astEnabled: {checked: true}, astKeyRow: {hidden: true}, astVoiceBargeIn: {}, astVoiceBargeInSens: {}};
-  for (const [mode, sensitivity] of [["smart", "low"], ["smart", "medium"], ["smart", "high"], ["off", "high"]]) {
+  for (const [mode, sensitivity] of [["name", "medium"], ["smart", "low"], ["smart", "medium"], ["smart", "high"], ["off", "high"]]) {
     nodes.astVoiceBargeIn.value = mode;
     nodes.astVoiceBargeInSens.value = sensitivity;
     const payload = {};
@@ -503,6 +520,7 @@ test("Перебивание: в настройки ассистента поп�
     });
     assert.equal(payload.assistant.voiceBargeInMode, mode);
     assert.equal(payload.assistant.voiceBargeInSensitivity, sensitivity);
+    assert.ok(!("callerVoiceLock" in payload.assistant) && !("topicMemoryEnabled" in payload.assistant));
   }
 });
 
@@ -574,6 +592,9 @@ test("settings search ranks specific actions first and skips unavailable control
   hidden.add("osmOpenWifiBtn"); // Browser without the native Android bridge
   assert.equal(lookup("Wi-Fi")[0].id, "devHost");
   assert.equal(lookup("шепот")[0].id, "astQuietWhisper");
+  assert.equal(lookup("только по имени")[0].id, "astVoiceBargeIn");
+  assert.equal(lookup("отвечать только позвавшему")[0].id, "astCallerVoiceLock");
+  assert.equal(lookup("память по темам")[0].id, "astTopicMemoryEnabled");
   hidden.add("logDownload");
   assert.equal(lookup("скачать лог").some(x => x.id === "logDownload"), false);
   assert.equal(lookup("несуществующий запрос").length, 0);
@@ -837,6 +858,14 @@ test("assistant choices round-trip across both ChatGPT logins and tolerate stale
   assert.throws(() => verifyAssistantSave({config:{assistant:{mode:"gemini"}}}, assistantSelection("openai")));
   assert.throws(() => verifyAssistantSave({config:{assistant:{openaiApiKeySet:false}}}, {openaiApiKey:"test"}));
   assert.throws(() => verifyAssistantSave({config:{assistant:{openaiModel:"gpt-realtime-2.1-mini"}}}, {openaiModel:"gpt-live-1.2"}));
+  for (const field of ["callerVoiceLock", "topicMemoryEnabled"]) {
+    for (const value of [true, false]) {
+      const patch = {[field]: value};
+      verifyAssistantSave({config:{assistant:patch}}, patch);
+      assert.throws(() => verifyAssistantSave({config:{assistant:{}}}, patch));
+      assert.throws(() => verifyAssistantSave({config:{assistant:{[field]:!value}}}, patch));
+    }
+  }
   for (const openaiOauthStandby of [true, false]) {
     const patch = {openaiOauthStandby};
     verifyAssistantSave({config:{assistant:patch}}, patch);

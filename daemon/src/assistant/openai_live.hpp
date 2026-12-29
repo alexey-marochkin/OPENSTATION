@@ -36,7 +36,8 @@ inline bool probe_confirmed(const json::Value& request) {
 inline bool settings_changed(const AssistantConfig& a, const AssistantConfig& b) {
     return selected(a) != selected(b) || (selected(a) &&
         (a.openai_api_key != b.openai_api_key || a.voice_barge_in_mode != b.voice_barge_in_mode ||
-         a.voice_barge_in_sensitivity != b.voice_barge_in_sensitivity || a.echo_guard != b.echo_guard));
+         a.voice_barge_in_sensitivity != b.voice_barge_in_sensitivity || a.echo_guard != b.echo_guard ||
+         a.caller_voice_lock != b.caller_voice_lock));
 }
 
 // Вместо запрещённого ввода отправляем тишину той же длины. MUTE останавливает всю сессию.

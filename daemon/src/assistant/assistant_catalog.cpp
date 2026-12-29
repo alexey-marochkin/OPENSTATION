@@ -97,6 +97,24 @@ json::Value make_func_decl(const char* name,
     return fn;
 }
 
+// Статус Home Assistant берём из локальных настроек без сетевого запроса на wake.
+std::string home_assistant_summary(const HomeAssistantConfig& cfg) {
+    if (!ha_is_configured(cfg)) return "- Home Assistant не настроен.\n";
+    return "- Home Assistant настроен независимо от Яндекс Умного дома и Zigbee. "
+           "При вопросе о подключении, комнатах, устройствах, датчиках или сценариях Home Assistant сначала вызови ha_get_states. "
+           "Для истории и расхода за период используй ha_get_history / ha_get_statistics (с локальным смещением времени). "
+           "О доступности суди по результату, а не по system_info. Для проверки ничего не переключай.\n";
+}
+
+// Наличие URL и токена не доказывает доступность API. Не передаём секреты и идентификаторы устройств.
+json::Value home_assistant_diagnostics(const HomeAssistantConfig& cfg) {
+    auto info = json::Value::make_obj();
+    const bool configured = ha_is_configured(cfg);
+    info["configured"] = json::Value::make_bool(configured);
+    if (configured) info["checkTool"] = json::Value::make_str("ha_get_states");
+    return info;
+}
+
 // Статус берём из настроек без сетевого запроса при каждом пробуждении станции.
 std::string yandex_iot_summary(const YandexIotConfig& cfg) {
     if (cfg.token.empty()) return "- Яндекс Умный дом не настроен.\n";
@@ -114,6 +132,60 @@ json::Value yandex_iot_diagnostics(const YandexIotConfig& cfg) {
     if (cfg.enabled && !cfg.token.empty()) info["checkTool"] = json::Value::make_str("yandex_iot_devices");
     return info;
 }
+
+namespace {
+
+// Формирует инструкцию по подключённым сервисам умного дома без навязывания и без упоминания неактивных систем.
+std::string build_smart_home_prompt_block(ToolCatalogOptions opts) {
+    std::string out;
+    const bool ha = opts.include_home_assistant;
+    const bool yiot = opts.include_yandex_iot;
+    if (ha) {
+        out += "- Home Assistant: ha_get_states для устройств, датчиков, сцен и состояний; ha_call_service для управления; "
+               "ha_get_history или ha_get_statistics для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум»). ";
+    }
+    if (yiot) {
+        out += ha ? "Яндекс Умный дом: " : "- Яндекс Умный дом: ";
+        out += "yandex_iot_devices (поддерживает query) для списка устройств, комнат и сценариев; "
+               "yandex_iot_control для управления (on/off, brightness, temperature или scenario_id). ";
+    }
+    if (ha && yiot) {
+        out += "Если сервис не назван, ищи по имени прибора через query. Проверь также otherServices, "
+               "учти knownRoutes как подсказку, а не команду. При ошибке одного сервиса не говори, что прибора нет. "
+               "При неоднозначности уточни комнату или сервис. Одну команду отправляй только одному прибору. ";
+    }
+    out += (ha || yiot) ? "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
+                        : "- Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). ";
+    out += "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» "
+           "(например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), ";
+    if (ha && yiot) {
+        out += "СРАЗУ проверь локальный сценарий (smart_home_scene); при промахе используй otherServices для выбора единственного сценария "
+               "Home Assistant или Яндекс Умного дома, не запускай два действия одновременно и при совпадении в обоих сервисах уточни у пользователя. ";
+    } else if (ha) {
+        out += "СРАЗУ проверь подходящий локальный сценарий (smart_home_scene) или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service), без дублирования. ";
+    } else if (yiot) {
+        out += "СРАЗУ проверь подходящий локальный сценарий (smart_home_scene) или сценарий Яндекс Умного дома (yandex_iot_devices -> yandex_iot_control), без дублирования. ";
+    } else {
+        out += "СРАЗУ проверь и запусти подходящий локальный сценарий (smart_home_scene). ";
+    }
+    out += "При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n";
+    return out;
+}
+
+// Формирует перечень доступных инструментов умного дома для fallback-описания device_power без HDMI-CEC.
+std::string build_tv_fallback_tools_hint(ToolCatalogOptions opts) {
+    std::string list;
+    auto add = [&](const char* tool) {
+        if (!list.empty()) list += ", ";
+        list += tool;
+    };
+    if (opts.include_yandex_iot) add("yandex_iot_control");
+    if (opts.include_home_assistant) add("ha_call_service");
+    add("smart_home_scene");
+    return list;
+}
+
+} // namespace
 
 // localtime_r is POSIX-only; host builds get the equivalent localtime_s.
 static void fill_local_tm(std::time_t t, struct tm& out) {
@@ -251,8 +323,18 @@ if (c.agent_orchestrator) {
           "  * agent='news' — свежий дайджест новостей с проверкой дат и первоисточников (вкл. RSS);\n"
           "  * agent='spotify' — Spotify, SoundCloud, Qobuz, Tidal, интернет-радио и управление/перемотка Bluetooth;\n"
           "  * agent='pc' — включение ПК (WOL), проверка статуса, выключение и перезагрузка сейчас или по таймеру;\n"
-          "  * agent='diagnostics' — безопасная read-only диагностика станции, сети, Zigbee, истории/статистики Home Assistant, ПК и служб (без Режима Агента);\n"
-          "  * agent='home' — составные сценарии умного дома (HA, история/статистика, Zigbee, Яндекс Умный дом, ПК, MQTT, отложенные действия);\n"
+          + std::string(opts.include_home_assistant
+              ? "  * agent='diagnostics' — безопасная read-only диагностика станции, сети, Zigbee, истории/статистики Home Assistant, ПК и служб (без Режима Агента);\n"
+              : (opts.include_yandex_iot
+                  ? "  * agent='diagnostics' — безопасная read-only диагностика станции, сети, Zigbee, Яндекс Умного дома, ПК и служб (без Режима Агента);\n"
+                  : "  * agent='diagnostics' — безопасная read-only диагностика станции, сети, Zigbee, ПК и служб (без Режима Агента);\n"))
+          + std::string(opts.include_home_assistant && opts.include_yandex_iot
+              ? "  * agent='home' — составные сценарии умного дома (HA, история/статистика, Zigbee, Яндекс Умный дом, ПК, MQTT, отложенные действия);\n"
+              : (opts.include_home_assistant
+                  ? "  * agent='home' — составные сценарии умного дома (HA, история/статистика, Zigbee, ПК, MQTT, отложенные действия);\n"
+                  : (opts.include_yandex_iot
+                      ? "  * agent='home' — составные сценарии умного дома (Яндекс Умный дом, Zigbee, ПК, MQTT, отложенные действия);\n"
+                      : "  * agent='home' — составные сценарии умного дома (Zigbee, ПК, MQTT, отложенные действия);\n"))) +
           "  * agent='media' — кросс-сервисный подбор музыки, видео, кино, радио и Bluetooth-управления;\n"
           "  * agent='screen' — многошаговая навигация внутри ТВ-приложений по скриншотам;\n"
           "  * agent='web' — глубокий веб-ресерч по нескольким источникам (цены, характеристики, документация);\n"
@@ -315,10 +397,7 @@ if (!c.memory_notes.empty()) {
 }
     sp += "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
           "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
-          "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history или ha_get_statistics. "
-          "Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, yandex_iot_control для управления (on/off, brightness, temperature или scenario_id). "
-          "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
-          "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
+          + build_smart_home_prompt_block(opts) +
           "Встроенный Zigbee: zigbee_list_devices, zigbee_control, zigbee_rename_device (переименование и назначение комнаты) и zigbee_permit_join для сопряжения.\n"
           "Для цветного света Zigbee выбери устройство с supportsColor и передай command=color и rgb в формате #RRGGBB. "
           "Для тёплого или холодного белого используй color_temp на устройствах с supportsColorTemp. "
@@ -419,11 +498,15 @@ json::Value build_tool_decls(const AssistantConfig& c,
     {
         Value p = Value::make_obj();
         p["action"] = make_enum_prop("Screen or daemon lifecycle action", {"screen_wake", "screen_sleep", "restart_daemon"});
+        const std::string no_cec_desc =
+            "Put the speaker/station itself to sleep or wake it (screen_wake, screen_sleep; pauses music and turns off the LED ring), or safely restart the openstationd daemon (restart_daemon). Never use device_power to turn only the TV on or off — HDMI-CEC is unavailable on this station, so use Smart Home tools (" +
+            build_tv_fallback_tools_hint(opts) +
+            ") if a TV device exists there. Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec.";
         decls.push(make_func_decl(
             "device_power",
             opts.include_tv_hdmi_cec
                 ? "Put the speaker/station itself to sleep or wake it (screen_wake, screen_sleep; pauses music and turns off the LED ring), or safely restart the openstationd daemon (restart_daemon). Never use device_power to turn only the TV on or off — always call tv_hdmi_cec(action='wake'|'standby') for TV power. Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec."
-                : "Put the speaker/station itself to sleep or wake it (screen_wake, screen_sleep; pauses music and turns off the LED ring), or safely restart the openstationd daemon (restart_daemon). Never use device_power to turn only the TV on or off — HDMI-CEC is unavailable on this station, so use Smart Home tools (yandex_iot_control, ha_call_service, smart_home_scene) if a TV device exists there. Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec.",
+                : no_cec_desc.c_str(),
             std::move(p),
             {"action"},
             nb));
@@ -848,20 +931,32 @@ json::Value build_tool_decls(const AssistantConfig& c,
     if (c.agent_orchestrator) {
         {
             Value p = Value::make_obj();
-            p["agent"] = make_enum_prop(
-                "Specialist agent ID (17 total): 'artist' (draw on TV or LED), 'radio' (Internet radio), 'yandex_music' (exact YM tracks, fairy tales, audiobooks, podcasts, playlist of the day), "
+            const std::string agent_desc =
+                std::string("Specialist agent ID (17 total): 'artist' (draw on TV or LED), 'radio' (Internet radio), 'yandex_music' (exact YM tracks, fairy tales, audiobooks, podcasts, playlist of the day), "
                 "'calendar' (Google Calendar events list/create/move/delete + reminders), "
                 "'accessibility' (TalkBack/FocusReader guard & blind-friendly TV screen narration), "
                 "'planner' (morning/daily briefing: calendar, weather, home, timers in parallel), "
                 "'timers' (timers, sleep timers, alarms, delayed plugin actions), "
                 "'news' (live multi-source news digest + RSS), "
                 "'spotify' (Spotify, SoundCloud, Qobuz, Tidal, radio, Bluetooth playback/seek), "
-                "'pc' (PC WOL, shutdown, reboot, status, scheduled PC power), "
-                "'diagnostics' (safe read-only diagnostics of station, Zigbee, HA history/stats, PC, a11y), "
-                "'home' (multi-device HA/Zigbee/Yandex IoT/PC/MQTT smart home), "
-                "'media' (cross-service music/video/TV curation), "
-                "'screen' (TV Vision + UI navigation), 'web' (multi-source web research), 'adb' (system/ADB/logs/APK), "
-                "'coder' (write, run & debug code in sandboxed agent_workspace: sh/bash/awk + Termux python3/node/c/cpp)",
+                "'pc' (PC WOL, shutdown, reboot, status, scheduled PC power), ")
+                + (opts.include_home_assistant
+                    ? "'diagnostics' (safe read-only diagnostics of station, Zigbee, HA history/stats, PC, a11y), "
+                    : (opts.include_yandex_iot
+                        ? "'diagnostics' (safe read-only diagnostics of station, Zigbee, Yandex IoT, PC, a11y), "
+                        : "'diagnostics' (safe read-only diagnostics of station, Zigbee, PC, a11y), "))
+                + (opts.include_home_assistant && opts.include_yandex_iot
+                    ? "'home' (multi-device HA/Zigbee/Yandex IoT/PC/MQTT smart home), "
+                    : (opts.include_home_assistant
+                        ? "'home' (multi-device HA/Zigbee/PC/MQTT smart home), "
+                        : (opts.include_yandex_iot
+                            ? "'home' (multi-device Yandex IoT/Zigbee/PC/MQTT smart home), "
+                            : "'home' (multi-device Zigbee/PC/MQTT smart home), ")))
+                + "'media' (cross-service music/video/TV curation), "
+                  "'screen' (TV Vision + UI navigation), 'web' (multi-source web research), 'adb' (system/ADB/logs/APK), "
+                  "'coder' (write, run & debug code in sandboxed agent_workspace: sh/bash/awk + Termux python3/node/c/cpp)";
+            p["agent"] = make_enum_prop(
+                agent_desc.c_str(),
                 {"yandex_music", "calendar", "accessibility", "planner", "timers", "news", "spotify",
                  "pc", "diagnostics", "home", "media", "screen", "web", "adb", "coder", "artist", "radio"});
             p["goal"] = make_prop("STRING", "Clear Russian or English goal describing what the specialist agent must accomplish and verify");
@@ -983,62 +1078,64 @@ json::Value build_tool_decls(const AssistantConfig& c,
             nb));
     }
 
-    {
-        Value p = Value::make_obj();
-        p["domain"] = make_prop("STRING", "Optional Home Assistant domain filter e.g. light, switch, climate, cover, fan, scene, script, sensor");
-        p["query"] = make_prop("STRING", "Optional case-insensitive Russian or English substring to match friendly name, room/area, or entity_id");
-        decls.push(make_func_decl(
-            "ha_get_states",
-            "Fetch live devices, sensors, climate, scenes, and states from Home Assistant. Always call this before saying smart home devices are unavailable or unknown.",
-            std::move(p),
-            {},
-            nb));
-    }
+    if (opts.include_home_assistant) {
+        {
+            Value p = Value::make_obj();
+            p["domain"] = make_prop("STRING", "Optional Home Assistant domain filter e.g. light, switch, climate, cover, fan, scene, script, sensor");
+            p["query"] = make_prop("STRING", "Optional case-insensitive Russian or English substring to match friendly name, room/area, or entity_id");
+            decls.push(make_func_decl(
+                "ha_get_states",
+                "Read live Home Assistant devices, scenes and states. Use query to find a device by name; check otherServices before reporting no match.",
+                std::move(p),
+                {},
+                nb));
+        }
 
-    {
-        Value p = Value::make_obj();
-        p["domain"] = make_prop("STRING", "Home Assistant domain e.g. light, switch, fan, cover, climate, scene, script, lock, automation, homeassistant");
-        p["service"] = make_prop("STRING", "Service name e.g. turn_on, turn_off, toggle, set_temperature, open_cover, close_cover");
-        p["entity_id"] = make_prop("STRING", "Target entity_id e.g. light.living_room");
-        p["brightness_pct"] = make_prop("INTEGER", "Optional light brightness percent 0..100");
-        p["temperature"] = make_prop("NUMBER", "Optional target temperature for climate/water_heater");
-        p["data_json"] = make_prop("STRING", "Optional JSON object string with extra Home Assistant service parameters");
-        decls.push(make_func_decl(
-            "ha_call_service",
-            "Control any configured Home Assistant entity or run a scene/script/automation.",
-            std::move(p),
-            {"domain", "service", "entity_id"},
-            nb));
-    }
+        {
+            Value p = Value::make_obj();
+            p["domain"] = make_prop("STRING", "Home Assistant domain e.g. light, switch, fan, cover, climate, scene, script, lock, automation, homeassistant");
+            p["service"] = make_prop("STRING", "Service name e.g. turn_on, turn_off, toggle, set_temperature, open_cover, close_cover");
+            p["entity_id"] = make_prop("STRING", "Target entity_id e.g. light.living_room");
+            p["brightness_pct"] = make_prop("INTEGER", "Optional light brightness percent 0..100");
+            p["temperature"] = make_prop("NUMBER", "Optional target temperature for climate/water_heater");
+            p["data_json"] = make_prop("STRING", "Optional JSON object string with extra Home Assistant service parameters");
+            decls.push(make_func_decl(
+                "ha_call_service",
+                "Control any configured Home Assistant entity or run a scene/script/automation.",
+                std::move(p),
+                {"domain", "service", "entity_id"},
+                nb));
+        }
 
-    {
-        Value p = Value::make_obj();
-        p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id e.g. sensor.outdoor_temperature");
-        p["start_time"] = make_prop("STRING", "Optional ISO-8601 start time in station local timezone offset (e.g. 2026-12-24T00:00:00+02:00; naive local time also uses station timezone; do NOT use Z/UTC for local midnight; default: 24h ago)");
-        p["end_time"] = make_prop("STRING", "Optional ISO-8601 end time in station local timezone offset (default: now)");
-        p["max_points"] = make_prop("INTEGER", "Optional max returned points 5..120 (default 50)");
-        decls.push(make_func_decl(
-            "ha_get_history",
-            "Fetch recorded state history for a Home Assistant entity over a time range (uses existing HA token).",
-            std::move(p),
-            {"entity_id"},
-            false));
-    }
+        {
+            Value p = Value::make_obj();
+            p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id e.g. sensor.outdoor_temperature");
+            p["start_time"] = make_prop("STRING", "Optional ISO-8601 start time in station local timezone offset (e.g. 2026-12-24T00:00:00+02:00; naive local time also uses station timezone; do NOT use Z/UTC for local midnight; default: 24h ago)");
+            p["end_time"] = make_prop("STRING", "Optional ISO-8601 end time in station local timezone offset (default: now)");
+            p["max_points"] = make_prop("INTEGER", "Optional max returned points 5..120 (default 50)");
+            decls.push(make_func_decl(
+                "ha_get_history",
+                "Fetch recorded state history for a Home Assistant entity over a time range (uses existing HA token).",
+                std::move(p),
+                {"entity_id"},
+                false));
+        }
 
-    {
-        Value p = Value::make_obj();
-        p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id e.g. sensor.energy_daily or sensor.temperature");
-        p["start_time"] = make_prop("STRING", "Optional ISO-8601 start time in station local timezone offset (e.g. 2026-12-24T00:00:00+02:00; naive local time also uses station timezone; do NOT use Z/UTC for local midnight; default: 24h ago)");
-        p["end_time"] = make_prop("STRING", "Optional ISO-8601 end time in station local timezone offset (default: now)");
-        p["period"] = make_prop("STRING", "Optional recorder period: 5minute, hour, day, week, month (default: hour)");
-        p["window_start_hour"] = make_prop("INTEGER", "Optional daily recurring window start hour in local timezone (0..23), e.g. 1 for 01:00-05:00 every night across a month. Returns compact per-day deltas in windowDays without dumping all raw buckets.");
-        p["window_end_hour"] = make_prop("INTEGER", "Optional daily recurring window end hour in local timezone (0..23, exclusive), e.g. 5 for 01:00-05:00 (supports overnight windows like 23 to 5).");
-        decls.push(make_func_decl(
-            "ha_get_statistics",
-            "Fetch long-term statistics (recorder.get_statistics with mean/min/max/sum/state/change and totalChange for energy/water/gas consumption over a period, or recurring daily time windows via window_start_hour/window_end_hour such as every night 01:00-05:00 over a month) or aggregated min/max/avg/delta/change/totalChange from history for a Home Assistant sensor.",
-            std::move(p),
-            {"entity_id"},
-            false));
+        {
+            Value p = Value::make_obj();
+            p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id e.g. sensor.energy_daily or sensor.temperature");
+            p["start_time"] = make_prop("STRING", "Optional ISO-8601 start time in station local timezone offset (e.g. 2026-12-24T00:00:00+02:00; naive local time also uses station timezone; do NOT use Z/UTC for local midnight; default: 24h ago)");
+            p["end_time"] = make_prop("STRING", "Optional ISO-8601 end time in station local timezone offset (default: now)");
+            p["period"] = make_prop("STRING", "Optional recorder period: 5minute, hour, day, week, month (default: hour)");
+            p["window_start_hour"] = make_prop("INTEGER", "Optional daily recurring window start hour in local timezone (0..23), e.g. 1 for 01:00-05:00 every night across a month. Returns compact per-day deltas in windowDays without dumping all raw buckets.");
+            p["window_end_hour"] = make_prop("INTEGER", "Optional daily recurring window end hour in local timezone (0..23, exclusive), e.g. 5 for 01:00-05:00 (supports overnight windows like 23 to 5).");
+            decls.push(make_func_decl(
+                "ha_get_statistics",
+                "Fetch long-term statistics (recorder.get_statistics with mean/min/max/sum/state/change and totalChange for energy/water/gas consumption over a period, or recurring daily time windows via window_start_hour/window_end_hour such as every night 01:00-05:00 over a month) or aggregated min/max/avg/delta/change/totalChange from history for a Home Assistant sensor.",
+                std::move(p),
+                {"entity_id"},
+                false));
+        }
     }
 
     {
@@ -1051,28 +1148,31 @@ json::Value build_tool_decls(const AssistantConfig& c,
             nb));
     }
 
-    {
-        Value p = Value::make_obj();
-        decls.push(make_func_decl(
-            "yandex_iot_devices",
-            "List Yandex Smart Home devices, rooms, live states and scenarios via the configured Yandex IoT API token.",
-            std::move(p),
-            {},
-            nb));
-    }
+    if (opts.include_yandex_iot) {
+        {
+            Value p = Value::make_obj();
+            p["query"] = make_prop("STRING", "Optional case-insensitive Russian or English substring to filter device, room, or scenario names");
+            decls.push(make_func_decl(
+                "yandex_iot_devices",
+                "Read Yandex Smart Home devices, rooms, live states and scenarios. Use query for a device name even if the user did not specify a smart home service.",
+                std::move(p),
+                {},
+                nb));
+        }
 
-    {
-        Value p = Value::make_obj();
-        p["device_id"] = make_prop("STRING", "Yandex Smart Home device ID from yandex_iot_devices (omit when running scenario_id)");
-        p["scenario_id"] = make_prop("STRING", "Yandex Smart Home scenario ID from yandex_iot_devices");
-        p["command"] = make_enum_prop("Action to perform on a device", {"on", "off", "brightness", "temperature"});
-        p["value"] = make_prop("NUMBER", "Numeric value for brightness (1..100) or temperature (C)");
-        decls.push(make_func_decl(
-            "yandex_iot_control",
-            "Control a Yandex Smart Home device or run a Yandex Smart Home scenario via api.iot.yandex.net.",
-            std::move(p),
-            {},
-            nb));
+        {
+            Value p = Value::make_obj();
+            p["device_id"] = make_prop("STRING", "Yandex Smart Home device ID from yandex_iot_devices (omit when running scenario_id)");
+            p["scenario_id"] = make_prop("STRING", "Yandex Smart Home scenario ID from yandex_iot_devices");
+            p["command"] = make_enum_prop("Action to perform on a device", {"on", "off", "brightness", "temperature"});
+            p["value"] = make_prop("NUMBER", "Numeric value for brightness (1..100) or temperature (C)");
+            decls.push(make_func_decl(
+                "yandex_iot_control",
+                "Control a Yandex Smart Home device or run a Yandex Smart Home scenario via api.iot.yandex.net.",
+                std::move(p),
+                {},
+                nb));
+        }
     }
 
     {

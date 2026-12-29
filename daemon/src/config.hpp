@@ -208,10 +208,22 @@ struct AssistantConfig {
     bool gemini_code_execution = false;            // tools: { codeExecution: {} } (unsupported in Live API)
     bool agent_mode = true;
     bool echo_guard = true;
-    // Commands is the safe default; full additionally enables speech-level interruption.
-    std::string voice_barge_in_mode = "commands"; // smart | full | commands | off
+    // По умолчанию перебивание ответа работает только по имени; прежние режимы выбираются вручную.
+    std::string voice_barge_in_mode = "name"; // name | smart | full | commands | off
     // Уровень чувствительности умного перебивания на базе Silero VAD.
     std::string voice_barge_in_sensitivity = "medium"; // low | medium | high
+    // Временная привязка активного диалога к голосу инициатора без сохранения биометрии на диске.
+    bool caller_voice_lock = true;
+    // Разрешение сохранять компактные тематические сводки разговоров; по умолчанию отключено.
+    bool topic_memory_enabled = false;
+    // Проверяет, разрешено ли прерывание ответа по имени ассистента (все режимы, кроме off).
+    bool wake_interrupt_enabled() const {
+        return voice_barge_in_mode == "name" || voice_barge_in_mode == "commands" ||
+               voice_barge_in_mode == "smart" || voice_barge_in_mode == "full";
+    }
+    // Проверяет, активен ли строгий режим перебивания только по имени.
+    bool name_only_voice_barge_in() const { return voice_barge_in_mode == "name"; }
+    // Проверяет, разрешены ли отдельные команды остановки («стоп», «замолчи», «хватит») при ответе.
     bool voice_commands_enabled() const {
         return voice_barge_in_mode == "smart" || voice_barge_in_mode == "full" ||
                voice_barge_in_mode == "commands";
@@ -424,6 +436,8 @@ struct DaemonConfig {
     IntercomConfig intercom;
     ZigbeeConfig zigbee;
     AccessibilityConfig accessibility;
+    // Выставляется при одноразовой миграции старого дискового конфига в режим voiceBargeInMode="name".
+    bool voice_barge_in_migrated_on_load = false;
 
     json::Value to_json() const;
     void from_json(const json::Value& v);

@@ -26,6 +26,8 @@ struct WakeWordSettings {
     // Separate graph for the brief stop continuation after a name interruption.
     // The model is shared; no additional inference engine is loaded.
     std::string stop_keywords;
+    // В режиме по имени одиночный «стоп» не может вытеснить распознанное обращение.
+    bool name_only = false;
     float score = 1.5f;
     int num_threads = 1;
     int mic_sensitivity = 85;

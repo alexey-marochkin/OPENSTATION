@@ -831,9 +831,11 @@ def smart_barge_in(browser):
         sens_row = p.locator("#astVoiceBargeInSensRow")
         hint = p.locator("#astVoiceBargeInHint")
         sens_hint = p.locator("#astVoiceBargeInSensHint")
-        assert mode.is_visible() and mode.input_value() == "commands"
+        assert mode.is_visible() and mode.input_value() == "name"
+        assert mode.locator("option:checked").inner_text() == "Только по имени"
         assert sens_row.is_hidden()
-        assert "Команды остановки" in hint.inner_text()
+        assert "назовите имя ассистента" in hint.inner_text() and "отдельное «стоп»" in hint.inner_text()
+        assert not ui.writes("config")
 
         with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
             mode.select_option("smart")
@@ -875,7 +877,7 @@ def smart_barge_in(browser):
         p.wait_for_function("() => !astVoiceBargeInHint.textContent.includes('детектор речи недоступен')")
         assert "Silero VAD" in hint.inner_text()
 
-        for next_mode in ("commands", "full", "off"):
+        for next_mode in ("commands", "full", "off", "name"):
             if mode.input_value() != "smart":
                 with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
                     mode.select_option("smart")
@@ -885,8 +887,116 @@ def smart_barge_in(browser):
             sens_row.wait_for(state="hidden")
             assert ui.writes("config")[-1]["assistant"]["voiceBargeInMode"] == next_mode
 
+        p.reload()
+        ui.navigate("alice")
+        details_summary.click()
+        assert mode.input_value() == "name" and sens_row.is_hidden()
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
         ui.close()
         print("OK smart barge-in mode, sensitivity, reload, VAD telemetry and layout", w, h)
+
+
+# Проверяет независимые настройки, защиту несохранённого выбора и очистку тем без записи заметок.
+def dialog_options(browser):
+    for w, h in [(320, 568), (1280, 800)]:
+        ui = Panel(browser, w, h)
+        p = ui.page
+        cfg = ui.status["config"]["assistant"]
+        cfg.update(enabled=True, mode="gemini", routing="chatgpt_oauth", memoryNotes=["Обычная заметка"])
+        voice = dict(enabled=True, locked=True, rejected=3, name="Скрытое имя")
+        topics = dict(enabled=False, count=2, active=False, title="Скрытая тема")
+        ui.status["assistant"].update(callerVoice=voice, topicMemory=topics)
+        caller = p.get_by_role("checkbox", name="Отвечать только позвавшему")
+        memory = p.get_by_role("checkbox", name="Память по темам")
+        retry = p.locator("#astTopicMemoryEnabledRetry")
+        clear = p.get_by_role("button", name="Очистить память по темам")
+        dialog = p.get_by_role("dialog", name="Очистить память по темам?")
+        confirm = dialog.get_by_role("button", name="Удалить темы")
+        clears = []
+
+        # Другой клиент меняет профиль до обработки запроса, но панель ещё не получила телеметрию.
+        def clear_topics(route):
+            assert route.request.method == "POST"
+            clears.append(route.request.post_data_json)
+            if len(clears) == 1:
+                cfg.update(listener="Новый профиль", memoryNotes=["Заметка нового профиля"])
+            if clears[-1].get("current") != cfg["listener"]:
+                return route.fulfill(status=409, json={"ok": False})
+            if len(clears) == 2:
+                return route.fulfill(json={"ok": False})
+            topics.update(count=0, active=False)
+            return route.fulfill(json={"ok": True})
+
+        # Открываем оба раздела в обычном режиме панели, в том числе после перезагрузки.
+        def open_options():
+            p.reload()
+            ui.navigate("alice")
+            for title in ("Отклик и команды без имени", "Память и заметки"):
+                p.locator("#tab-alice .settings-fold > summary").filter(has_text=title).click()
+            assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
+
+        p.route("**/api/assistant/topics/clear", clear_topics)
+        open_options()
+        assert caller.is_checked() and not memory.is_checked() and not ui.writes("config")
+        assert "Отклонено: 3" in p.locator("#astCallerVoiceStatus").inner_text()
+        assert "Сохранено тем: 2" in p.locator("#astTopicMemoryStatus").inner_text()
+        assert "Скрытое имя" not in p.locator("#astCallerVoiceStatus").inner_text()
+        assert "Скрытая тема" not in p.locator("#astTopicMemoryStatus").inner_text()
+        assert "не идентификация" in p.locator("#astCallerVoiceHint").inner_text()
+        assert "провайдер может получить выдержку" in p.locator("#astTopicMemoryHint").inner_text()
+        assert "В GPT-Live-1.2 память недоступна" in p.locator("#astTopicMemoryScope").inner_text()
+        assert clear.is_enabled()
+        ui.ignore_config = True
+        memory.press("Space")
+        retry.wait_for()
+        ui.ignore_config = False
+        voice.update(enabled=False, locked=False)
+        with p.expect_response("**/api/config"):
+            caller.uncheck()
+        assert memory.is_checked() and retry.is_visible()
+        topics.update(enabled=True, active=True)
+        retry.click()
+        p.wait_for_function("() => !astTopicMemoryEnabled.disabled && astTopicMemoryEnabledRetry.hidden")
+        assert ui.writes("config") == [{"assistant": {"topicMemoryEnabled": True}},
+                                       {"assistant": {"callerVoiceLock": False}},
+                                       {"assistant": {"topicMemoryEnabled": True}}]
+
+        open_options()
+        assert not caller.is_checked() and memory.is_checked()
+        assert "Тема выбрана" in p.locator("#astTopicMemoryStatus").inner_text()
+        clear.press("Enter")
+        assert dialog.get_by_role("button", name="Отмена").evaluate("e => e === document.activeElement")
+        assert "Обычные заметки останутся" in dialog.inner_text()
+        assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+        p.keyboard.press("Escape")
+        assert not clears and clear.evaluate("e => e === document.activeElement")
+        clear.click()
+        cfg.update(listener="Другой профиль", memoryNotes=["Заметка другого профиля"])
+        p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
+        confirm.click()
+        dialog.wait_for(state="hidden")
+        assert not clears
+        clear.click()
+        with p.expect_response("**/api/assistant/topics/clear") as conflict:
+            confirm.click()
+        assert conflict.value.status == 409 and clears == [{"current": "Другой профиль"}]
+        dialog.wait_for(state="hidden")
+        p.wait_for_function("() => listenerPick.value === 'Новый профиль' && !confirmClearTopics.disabled")
+        assert "Темы не удалены" in p.locator("#toast.err").inner_text()
+        assert topics["count"] == 2 and len(clears) == 1
+        clear.click()
+        confirm.click()
+        dialog.get_by_role("alert").filter(has_text="не подтвердила").wait_for()
+        assert clears[-1] == {"current": "Новый профиль"} and confirm.is_enabled()
+        confirm.evaluate("e => { e.click(); e.click(); }")
+        dialog.wait_for(state="hidden")
+        p.wait_for_function("() => clearTopicMemory.disabled && astTopicMemoryStatus.textContent.includes('Сохранённых тем нет')")
+        assert clears == [{"current": "Другой профиль"}, {"current": "Новый профиль"}, {"current": "Новый профиль"}]
+        assert len(ui.writes("config")) == 3
+        assert p.locator("#aliceMemoryBox .memory-note-text").inner_text() == "Заметка нового профиля"
+        assert memory.is_checked() and not caller.is_checked()
+        ui.close()
+        print("OK настройки диалога, повторное сохранение и очистка тем", w, h)
 
 
 def main():
@@ -909,6 +1019,7 @@ def main():
             ring_and_volume(browser)
             hdmi_modes(browser)
             smart_barge_in(browser)
+            dialog_options(browser)
         finally:
             browser.close()
 

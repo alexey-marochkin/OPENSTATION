@@ -411,8 +411,8 @@ void DaemonConfig::sanitize_and_validate() {
             if (clean.size() >= 256) break;
         }
         assistant.openai_api_key = std::move(clean);
-        if (!is_one_of(assistant.voice_barge_in_mode, {"smart", "full", "commands", "off"})) {
-            assistant.voice_barge_in_mode = "commands";
+        if (!is_one_of(assistant.voice_barge_in_mode, {"name", "smart", "full", "commands", "off"})) {
+            assistant.voice_barge_in_mode = "name";
         }
         if (!is_one_of(assistant.voice_barge_in_sensitivity, {"low", "medium", "high"})) {
             assistant.voice_barge_in_sensitivity = "medium";
@@ -865,8 +865,10 @@ json::Value DaemonConfig::to_json() const {
     ast["echoGuard"] = Value::make_bool(assistant.echo_guard);
     ast["voiceBargeInMode"] = Value::make_str(assistant.voice_barge_in_mode);
     ast["voiceBargeInSensitivity"] = Value::make_str(assistant.voice_barge_in_sensitivity);
-    ast["voiceBargeIn"] = Value::make_bool(assistant.voice_commands_enabled()); // legacy clients
+    ast["voiceBargeIn"] = Value::make_bool(assistant.wake_interrupt_enabled()); // legacy clients
     ast["freeBargeIn"] = Value::make_bool(assistant.speech_voice_barge_in()); // upstream compatibility view
+    ast["callerVoiceLock"] = Value::make_bool(assistant.caller_voice_lock);
+    ast["topicMemoryEnabled"] = Value::make_bool(assistant.topic_memory_enabled);
     ast["quietWhisperReply"] = Value::make_bool(assistant.quiet_whisper_reply);
     ast["speakerRecognition"] = Value::make_bool(assistant.speaker_recognition);
     ast["preRollMs"] = Value::make_int(assistant.pre_roll_ms);
@@ -1311,20 +1313,22 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("agentMode"); x && x->is_bool()) assistant.agent_mode = x->as_bool();
         if (auto* x = ast->get("echoGuard"); x && x->is_bool()) assistant.echo_guard = x->as_bool();
         // An explicit mode wins over the compatibility boolean in saved configs.
-        // Legacy "on" migrates to commands: never silently enable the risky full mode.
+        // Legacy "on" defaults to name: never silently enable speech-level interruption.
         if (auto* x = ast->get("voiceBargeInMode"); x && x->is_str()) {
             assistant.voice_barge_in_mode = x->as_str();
         } else if (auto* legacy = ast->get("voiceBargeIn"); legacy && legacy->is_bool()) {
             if (!legacy->as_bool()) assistant.voice_barge_in_mode = "off";
-            else if (!assistant.voice_commands_enabled()) assistant.voice_barge_in_mode = "commands";
+            else if (!assistant.wake_interrupt_enabled()) assistant.voice_barge_in_mode = "name";
         } else if (auto* legacy = ast->get("freeBargeIn"); legacy && legacy->is_bool()) {
             // Legacy booleans never opt a saved configuration into full speech interruption.
-            if (!legacy->as_bool() && assistant.speech_voice_barge_in()) assistant.voice_barge_in_mode = "commands";
-            else if (legacy->as_bool() && !assistant.voice_commands_enabled()) assistant.voice_barge_in_mode = "commands";
+            if (!legacy->as_bool() && assistant.speech_voice_barge_in()) assistant.voice_barge_in_mode = "name";
+            else if (legacy->as_bool() && !assistant.wake_interrupt_enabled()) assistant.voice_barge_in_mode = "name";
         }
         if (auto* x = ast->get("voiceBargeInSensitivity"); x && x->is_str()) {
             assistant.voice_barge_in_sensitivity = x->as_str();
         }
+        if (auto* x = ast->get("callerVoiceLock"); x && x->is_bool()) assistant.caller_voice_lock = x->as_bool();
+        if (auto* x = ast->get("topicMemoryEnabled"); x && x->is_bool()) assistant.topic_memory_enabled = x->as_bool();
         if (auto* x = ast->get("quietWhisperReply"); x && x->is_bool()) assistant.quiet_whisper_reply = x->as_bool();
         if (auto* x = ast->get("speakerRecognition"); x && x->is_bool()) assistant.speaker_recognition = x->as_bool();
         if (auto* x = ast->get("preRollMs"); x && x->is_num()) assistant.pre_roll_ms = x->as_int();
@@ -1552,6 +1556,7 @@ void DaemonConfig::from_json(const json::Value& v) {
 }
 
 bool DaemonConfig::load() {
+    voice_barge_in_migrated_on_load = false;
     FILE* fp = fopen(path.c_str(), "rbe");
     if (!fp) {
         LOGI("Config", "No existing config at %s, using defaults", path.c_str());
@@ -1569,6 +1574,17 @@ bool DaemonConfig::load() {
         return false;
     }
     from_json(v);
+    // Одноразовая миграция старого дискового конфига: ранее активные режимы перебивания
+    // переводим в "name", сохраняя "off" и не перетирая последующий явный выбор после save().
+    const auto* migrated_flag = v.get("voiceBargeInNameMigrated");
+    const bool barge_migrated = migrated_flag && migrated_flag->is_bool() && migrated_flag->as_bool();
+    if (!barge_migrated && assistant.voice_barge_in_mode != "off" &&
+        assistant.voice_barge_in_mode != "name") {
+        LOGI("Config", "Migrated legacy voiceBargeInMode '%s' -> 'name'",
+             assistant.voice_barge_in_mode.c_str());
+        assistant.voice_barge_in_mode = "name";
+        voice_barge_in_migrated_on_load = true;
+    }
     saved_listeners.clear();
     assistant.listener = "Общий";
     if (auto* a = v.get("assistant"); a && a->get("listener")) {
@@ -1597,6 +1613,7 @@ bool DaemonConfig::load() {
 bool DaemonConfig::commit(const DaemonConfig& next) {
     if (path != next.path || !next.save()) return false;
     *this = next;
+    voice_barge_in_migrated_on_load = false;
     return true;
 }
 
@@ -1622,6 +1639,7 @@ bool DaemonConfig::save() const {
         return false;
     }
     auto persisted = to_json();
+    persisted["voiceBargeInNameMigrated"] = json::Value::make_bool(true);
     for (const auto& [name,prefs] : saved_listeners) {
         auto& p = persisted["savedListeners"][name];
         p["voice"] = json::Value::make_str(prefs.voice);

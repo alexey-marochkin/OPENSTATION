@@ -477,7 +477,8 @@ class MainActivity : Activity() {
     private var lastTimersFetchedMs: Long = 0L
     private var timersScreenRef: TimersScreen? = null
     private var astEchoGuardState = true
-    private var astVoiceBargeInMode = "commands"
+    private val bargeModes = listOf("name", "smart", "commands", "off", "full")
+    private var astVoiceBargeInMode = "name"
     private var remoteShortState = "assistant"
     private var remoteDoubleState = "play_pause"
     private var actionLongState = "setup_wizard"
@@ -4039,8 +4040,8 @@ class MainActivity : Activity() {
                         val newVoiceGender = pVoiceOptions.firstOrNull { it.id == pVoice }?.gender ?: pVoiceGender
                         val newEchoGuard = astCfg?.optBoolean("echoGuard", true) ?: true
                         val newBargeIn = astCfg?.optString("voiceBargeInMode", "")
-                            ?.takeIf { it in listOf("smart", "commands", "full", "off") }
-                            ?: if (astCfg?.optBoolean("voiceBargeIn", true) == false) "off" else "commands"
+                            ?.takeIf { it in bargeModes }
+                            ?: if (astCfg?.optBoolean("voiceBargeIn", true) == false) "off" else "name"
                         val inpCfg = cfg?.optJSONObject("input")
                         LiveOrbState.updateAssistantProvider(pProvider)
                         LiveOrbState.updateAssistantPersona(pName, pVoice, newVoiceGender)
@@ -6657,8 +6658,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         lateinit var pillBarge: TextView
-        val bargeModes = listOf("smart", "commands", "off", "full")
-        val bargeLabels = arrayOf("Умное (Silero VAD)", "По имени и командам", "Выключено", "На любую речь (бэта)")
+        val bargeLabels = arrayOf("Только по имени", "Умное (Silero VAD)", "По имени и командам", "Выключено", "На любую речь (бэта)")
         fun bargeLabel() = bargeLabels[bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)]
         pillBarge = makeModalChoicePill(bargeLabel(), false) {
             showTrackedDialog(

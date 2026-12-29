@@ -99,12 +99,12 @@
   familyHeading.classList.add("settings-secondary");
 
   const response = fold("Отклик и команды без имени", $("astWakeEn").closest(".grid-2-tight"),
-    row("astQuickMusic"), row("astWakeGuard"), row("astQuietWhisper"));
+    row("astQuickMusic"), row("astWakeGuard"), row("astCallerVoiceLock"), row("astQuietWhisper"));
   row("micSensitivity").after($("followUpControl"), response);
   fold("Шумоподавление и эхо", row("captureMode"),
     $("nsEnable").closest(".grid-2-tight"), $("pdmGain").closest(".grid-2-tight"));
   fold("Город и погода", row("locCity"));
-  fold("Память и заметки", row("newMemoryNote"));
+  fold("Память и заметки", row("newMemoryNote"), row("astTopicMemoryEnabled"));
   row("astAgentMode").classList.add("advanced-only");
 
   const startup = fold("Громкость при включении", row("startupVolume"), row("startupMaxVolume"));
@@ -393,6 +393,8 @@
     ["astWakeEn", "Отклик на имя", "голос пробуждение вызов алиса активация"],
     ["astQuickMusic", "Команды без имени", "быстрые стоп следующая следующее музыка алиса"],
     ["astWakeGuard", "Защита от ложных срабатываний", "ложное пробуждение включается сама kws защита"],
+    ["astCallerVoiceLock", "Отвечать только позвавшему", "сравнение голоса собеседник посторонние голоса"],
+    ["astVoiceBargeIn", "Голосовое перебивание агента", "только по имени команды стоп умное полное чувствительность"],
     ["astQuietWhisper", "Тихий ответ на шёпот", "шепотом тихо алиса"],
     ["astFollowUp", "Пауза после ответа", "продолжение диалога слушать сколько секунд ждать ожидание следующей фразы тишина не приглушать звук алиса"],
     ["astMaxSess", "Общий лимит диалога", "макс длина длительность сессии ассистента секунды"],
@@ -401,6 +403,7 @@
     ["aecEnable", "Подавление эха", "эхоподавление эхо слышит себя aec"],
     ["locCity", "Город и погода", "местоположение город прогноз погоды"],
     ["newMemoryNote", "Память и заметки", "личные факты запомнить алиса память"],
+    ["astTopicMemoryEnabled", "Память по темам", "история разговоров профиль сохранить очистить темы"],
     ["listenerPick", "Семейные профили", "пользователь профиль семья создать собеседник"],
     ["astMode", "Голосовой сервис и способ входа", "искусственный интеллект ии модель провайдер сервер локальный пк облако gemini openai chatgpt deepseek дипсик qwen подписка oauth распознавание речи"],
     ["astApiKey", "Ключ API ассистента", "gemini openai api key ключ токен резервный квота лимит бесплатный free tier google ротация"],

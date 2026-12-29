@@ -134,12 +134,15 @@ json::Value stub_plugin_tool() {
 constexpr const char* kIntentionalCapabilitiesAddition =
     "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
     "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
-    "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
-    "Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history "
-    "или ha_get_statistics. Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, "
+    "- Home Assistant: ha_get_states для устройств, датчиков, сцен и состояний; ha_call_service для управления; "
+    "ha_get_history или ha_get_statistics для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум»). "
+    "Яндекс Умный дом: yandex_iot_devices (поддерживает query) для списка устройств, комнат и сценариев; "
     "yandex_iot_control для управления (on/off, brightness, temperature или scenario_id). "
+    "Если сервис не назван, ищи по имени прибора через query. Проверь также otherServices, "
+    "учти knownRoutes как подсказку, а не команду. При ошибке одного сервиса не говори, что прибора нет. "
+    "При неоднозначности уточни комнату или сервис. Одну команду отправляй только одному прибору. "
     "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
-    "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
+    "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь локальный сценарий (smart_home_scene); при промахе используй otherServices для выбора единственного сценария Home Assistant или Яндекс Умного дома, не запускай два действия одновременно и при совпадении в обоих сервисах уточни у пользователя. При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
     "Встроенный Zigbee: zigbee_list_devices, zigbee_control, zigbee_rename_device (переименование и назначение комнаты) и zigbee_permit_join для сопряжения.\n"
     "Для цветного света Zigbee выбери устройство с supportsColor и передай command=color и rgb в формате #RRGGBB. "
     "Для тёплого или холодного белого используй color_temp на устройствах с supportsColorTemp. "
@@ -336,7 +339,7 @@ void assert_catalog_contract(const json::Value& decls, const AssistantConfig& cf
     expect_properties(catalog_function(decls, "ha_get_statistics"),
                       {{"entity_id", "STRING"}, {"start_time", "STRING"}, {"end_time", "STRING"},
                        {"period", "STRING"}, {"window_start_hour", "INTEGER"}, {"window_end_hour", "INTEGER"}}, {"entity_id"});
-    assert(!catalog_function(decls, "yandex_iot_devices").get("parameters"));
+    expect_properties(catalog_function(decls, "yandex_iot_devices"), {{"query", "STRING"}}, {});
     const auto& yandex = catalog_function(decls, "yandex_iot_control");
     expect_properties(yandex, {{"device_id", "STRING"}, {"scenario_id", "STRING"}, {"command", "STRING"},
                               {"value", "NUMBER"}}, {});

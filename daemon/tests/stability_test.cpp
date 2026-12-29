@@ -69,9 +69,13 @@ int main() {
     source.assistant.openai_voice = "coral";
     source.assistant.voice_barge_in_mode = "commands";
     source.assistant.voice_barge_in_sensitivity = "high";
+    source.assistant.caller_voice_lock = false;
+    source.assistant.topic_memory_enabled = true;
     target.assistant.openai_voice = "ash";
     target.assistant.voice_barge_in_mode = "off";
     target.assistant.voice_barge_in_sensitivity = "low";
+    target.assistant.caller_voice_lock = true;
+    target.assistant.topic_memory_enabled = false;
     source.assistant.gemini_api_key = "private-example";
     source.assistant.cloud_api_key = "private-example";
     source.assistant.memory_notes = {"private-example"};
@@ -100,6 +104,8 @@ int main() {
     assert(target.assistant.openai_voice == "coral");
     assert(target.assistant.voice_barge_in_mode == "commands");
     assert(target.assistant.voice_barge_in_sensitivity == "high");
+    assert(!target.assistant.caller_voice_lock);
+    assert(target.assistant.topic_memory_enabled);
     assert(target.audio.mic_muted && target.mqtt.password == "preserved");
     assert(target.led_ring.brightness == 71 && target.audio.eq_bands[0] == 2.5f);
     assert(target.alarms.size() == 1 && target.alarms.front().label == "Утро");
@@ -108,10 +114,14 @@ int main() {
     auto legacy = copy;
     legacy["settings"]["assistant"].obj_val.erase("voiceBargeInMode");
     legacy["settings"]["assistant"].obj_val.erase("voiceBargeInSensitivity");
+    legacy["settings"]["assistant"].obj_val.erase("callerVoiceLock");
+    legacy["settings"]["assistant"].obj_val.erase("topicMemoryEnabled");
     legacy["settings"]["assistant"].obj_val.erase("openaiVoice");
     legacy["settings"]["assistant"]["freeBargeIn"] = Value::make_bool(true);
     target.assistant.openai_voice = "ash";
     target.assistant.voice_barge_in_sensitivity = "low";
+    target.assistant.caller_voice_lock = true;
+    target.assistant.topic_memory_enabled = false;
     for (const auto* k : {"faceStyle","faceGlitches","faceEffects","faceBackground","faceEmotions"})
         legacy["settings"]["ledScreen"].obj_val.erase(k);
     legacy["settings"].obj_val.erase("night");
@@ -124,6 +134,52 @@ int main() {
     assert(target.assistant.openai_voice == "ash");
     assert(target.assistant.voice_barge_in_mode == "commands");
     assert(target.assistant.voice_barge_in_sensitivity == "low");
+    assert(target.assistant.caller_voice_lock);
+    assert(!target.assistant.topic_memory_enabled);
+    // Старый upstream-бэкап с freeBargeIn=true на выключенной станции включает безопасный режим name.
+    DaemonConfig off_target;
+    off_target.assistant.voice_barge_in_mode = "off";
+    assert(restore(legacy, off_target, digest));
+    assert(off_target.assistant.voice_barge_in_mode == "name");
+    assert(off_target.assistant.caller_voice_lock && !off_target.assistant.topic_memory_enabled);
+    // Режим name и независимые настройки callerVoiceLock/topicMemoryEnabled проходят round-trip в бэкапе.
+    source.assistant.voice_barge_in_mode = "name";
+    source.assistant.caller_voice_lock = true;
+    source.assistant.topic_memory_enabled = false;
+    auto name_backup = backup(source, "2.0.46", digest);
+    DaemonConfig name_target;
+    name_target.assistant.voice_barge_in_mode = "full";
+    name_target.assistant.caller_voice_lock = false;
+    name_target.assistant.topic_memory_enabled = true;
+    assert(restore(name_backup, name_target, digest));
+    assert(name_target.assistant.voice_barge_in_mode == "name");
+    assert(name_target.assistant.caller_voice_lock && !name_target.assistant.topic_memory_enabled);
+    // Противоречивый бэкап (name + freeBargeIn=true) или невалидные типы новых флагов отклоняются.
+    {
+        auto mismatch = name_backup;
+        mismatch["settings"]["assistant"]["freeBargeIn"] = Value::make_bool(true);
+        const auto mb = mismatch["settings"].dump(-1);
+        mismatch["sha256"] = Value::make_str(digest(mb.data(), mb.size()));
+        assert(!restore(mismatch, name_target, digest));
+
+        auto bad_mode = name_backup;
+        bad_mode["settings"]["assistant"]["voiceBargeInMode"] = Value::make_str("bogus");
+        const auto bmb = bad_mode["settings"].dump(-1);
+        bad_mode["sha256"] = Value::make_str(digest(bmb.data(), bmb.size()));
+        assert(!restore(bad_mode, name_target, digest));
+
+        auto bad_lock = name_backup;
+        bad_lock["settings"]["assistant"]["callerVoiceLock"] = Value::make_str("yes");
+        const auto blb = bad_lock["settings"].dump(-1);
+        bad_lock["sha256"] = Value::make_str(digest(blb.data(), blb.size()));
+        assert(!restore(bad_lock, name_target, digest));
+
+        auto bad_topic = name_backup;
+        bad_topic["settings"]["assistant"]["topicMemoryEnabled"] = Value::make_int(1);
+        const auto btb = bad_topic["settings"].dump(-1);
+        bad_topic["sha256"] = Value::make_str(digest(btb.data(), btb.size()));
+        assert(!restore(bad_topic, name_target, digest));
+    }
     // Бэкап с режимом smart и выбранной чувствительностью восстанавливается точно.
     source.assistant.voice_barge_in_mode = "smart";
     source.assistant.voice_barge_in_sensitivity = "high";
@@ -132,15 +188,21 @@ int main() {
     assert(restore(smart_backup, smart_target, digest));
     assert(smart_target.assistant.voice_barge_in_mode == "smart");
     assert(smart_target.assistant.voice_barge_in_sensitivity == "high");
-    // Старый бэкап, в котором есть voiceBargeInMode, но ещё нет voiceBargeInSensitivity, не ломает SHA/round-trip.
+    // Старый бэкап без voiceBargeInSensitivity, callerVoiceLock и topicMemoryEnabled не ломает SHA/round-trip.
     auto no_sens = smart_backup;
     no_sens["settings"]["assistant"].obj_val.erase("voiceBargeInSensitivity");
+    no_sens["settings"]["assistant"].obj_val.erase("callerVoiceLock");
+    no_sens["settings"]["assistant"].obj_val.erase("topicMemoryEnabled");
     const auto no_sens_body = no_sens["settings"].dump(-1);
     no_sens["sha256"] = Value::make_str(digest(no_sens_body.data(), no_sens_body.size()));
     smart_target.assistant.voice_barge_in_sensitivity = "low";
+    smart_target.assistant.caller_voice_lock = false;
+    smart_target.assistant.topic_memory_enabled = false;
     assert(restore(no_sens, smart_target, digest));
     assert(smart_target.assistant.voice_barge_in_mode == "smart");
     assert(smart_target.assistant.voice_barge_in_sensitivity == "low");
+    assert(!smart_target.assistant.caller_voice_lock);
+    assert(!smart_target.assistant.topic_memory_enabled);
     // Невалидная чувствительность в бэкапе должна отклоняться round-trip проверкой.
     auto bad_sens = smart_backup;
     bad_sens["settings"]["assistant"]["voiceBargeInSensitivity"] = Value::make_str("ultra");

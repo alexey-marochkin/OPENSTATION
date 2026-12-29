@@ -41,6 +41,23 @@ int main() {
     assert(wake_keyword_action(true, true, true, true, false, true) == WakeKeywordAction::Stop);
     assert(wake_keyword_action(true, true, true, true, false, false) == WakeKeywordAction::Ignore);
 
+    // Режим «Только по имени» (name_only=true): имя прерывает ответ и хвост, запускает в простое;
+    // отдельные «стоп»/«замолчи» не прерывают ответ и сессию, но останавливают будильник вне ответа.
+    assert(wake_keyword_action(false, true, true, false, true, false, true) == WakeKeywordAction::Interrupt);
+    assert(wake_keyword_action(false, true, true, true, true, false, true) == WakeKeywordAction::Interrupt);
+    assert(wake_keyword_action(false, true, true, true, false, false, true) == WakeKeywordAction::Start);
+    assert(wake_keyword_action(false, true, true, false, false, false, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(false, true, false, false, true, false, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(false, false, true, false, true, false, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(true, true, true, false, true, false, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(true, true, true, true, true, false, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(true, true, true, false, false, false, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(true, true, true, true, false, false, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(true, true, true, false, true, true, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(true, true, true, true, true, true, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(true, true, true, true, false, true, true) == WakeKeywordAction::Stop);
+    assert(wake_keyword_action(true, true, false, true, false, true, true) == WakeKeywordAction::Stop);
+
     // A provider can be idle while its buffered answer still plays. Keep the
     // microphone flowing, interrupt on the name, and stop on the stop command.
     assert(allow_voice_reply_tail(true, true, true, false));
@@ -103,6 +120,10 @@ int main() {
     assert(voice_stop_target(true, false, true, true, false, true, false, true, true) == VoiceStopTarget::Ignore);
     assert(voice_stop_target(true, false, true, true, false, true, true, true, true) == VoiceStopTarget::Assistant);
     assert(voice_stop_target(true, false, true, true, false, true, false, false, true) == VoiceStopTarget::Assistant);
+    // В режиме name voice_commands_enabled() == false: bare stop не прерывает ассистента,
+    // но вне ответа быстрая остановка музыки по-прежнему работает отдельно.
+    assert(voice_stop_target(true, true, true, false, true, true) == VoiceStopTarget::Ignore);
+    assert(voice_stop_target(false, false, false, false, true, true) == VoiceStopTarget::Music);
 
     BargeInGate gate;
     for (int i=0;i<100;++i) {

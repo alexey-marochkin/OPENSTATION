@@ -78,6 +78,8 @@ int main() {
     cfg.mode = "openai";
     cfg.follow_up_sec = 0;
     assert(openai_live::selected(cfg));
+    assert(cfg.voice_barge_in_mode == "name");
+    assert(cfg.caller_voice_lock && !cfg.topic_memory_enabled);
     assert(std::string(openai_live::kPath) == "/v1/live/sessions");
     auto other = cfg;
     assert(!openai_live::settings_changed(other, cfg));
@@ -86,9 +88,18 @@ int main() {
     other = cfg;
     other.voice_barge_in_mode = "off";
     assert(openai_live::settings_changed(other, cfg));
+    other.voice_barge_in_mode = "commands";
+    assert(openai_live::settings_changed(other, cfg));
     other = cfg;
     other.voice_barge_in_sensitivity = "high";
     assert(openai_live::settings_changed(other, cfg));
+    other = cfg;
+    other.caller_voice_lock = false;
+    assert(openai_live::settings_changed(other, cfg));
+    // GPT-Live-1.2 не использует тематическую память и всегда отключает серверное хранение.
+    other = cfg;
+    other.topic_memory_enabled = true;
+    assert(!openai_live::settings_changed(other, cfg));
 
     Value probe = Value::make_obj();
     probe["provider"] = Value::make_str("openai");
@@ -102,7 +113,7 @@ int main() {
     probe["provider"] = Value::make_str("chatgpt_oauth");
     assert(!openai_live::probe_confirmed(probe));
 
-    for (const auto* mode : {"off", "commands", "full", "smart"}) {
+    for (const auto* mode : {"off", "name", "commands", "full", "smart"}) {
         cfg.voice_barge_in_mode = mode;
         assert(openai_live::allow_input(cfg, false, false, false));
         assert(!openai_live::allow_input(cfg, true, false, false));
@@ -112,12 +123,17 @@ int main() {
         assert(!openai_live::allow_input(cfg, true, false, false, true));
         assert(!openai_live::allow_input(cfg, true, true, true, true));
     }
+    cfg.voice_barge_in_mode = "name";
+    cfg.echo_guard = false;
+    assert(!openai_live::allow_input(cfg, true, true, false, true));
     cfg.voice_barge_in_mode = "smart";
     cfg.echo_guard = false;
     assert(openai_live::allow_input(cfg, true, true, true, true));
     assert(!openai_live::allow_input(cfg, true, true, true, false));
     cfg.echo_guard = true;
     cfg.voice_barge_in_mode = "full";
+    // Даже при включённой локальной тематической памяти в Live-сессии store остаётся false.
+    cfg.topic_memory_enabled = true;
 
     script.incoming = {{20, started}, {21, sound}, {22, closed}};
     auto result = openai_live::run(ws, cfg, now_ms, nullptr);

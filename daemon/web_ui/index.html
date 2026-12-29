@@ -1137,8 +1137,23 @@
                 <button class="btn btn-sm btn-accent" id="btnAddMemoryNote" type="button">+ Запомнить</button>
               </div>
               <div>
-                <button class="btn btn-sm" id="clearMemoryNotes" type="button">Очистить память профиля</button>
+                <button class="btn btn-sm" id="clearMemoryNotes" type="button">Очистить заметки профиля</button>
               </div>
+            </div>
+
+            <div class="form-row dialog-option">
+              <label class="toggle-row" for="astTopicMemoryEnabled">
+                <span>Память по темам</span>
+                <input type="checkbox" id="astTopicMemoryEnabled" aria-describedby="astTopicMemoryHint astTopicMemoryScope astTopicMemoryStatus" />
+              </label>
+              <div class="hint" id="astTopicMemoryHint">Если включить, станция будет хранить краткие текстовые сводки локально, отдельно для каждого профиля. Выбранный провайдер может получить выдержку по текущей теме.</div>
+              <div class="hint" id="astTopicMemoryScope">Работает в ChatGPT Realtime (подписка или API OpenAI) и в резервном текстовом режиме ChatGPT. Для речи нужна расшифровка. В GPT-Live-1.2 память недоступна.</div>
+              <div class="hint" id="astTopicMemoryStatus" role="status">Ожидание данных…</div>
+              <div class="save-receipt">
+                <span id="astTopicMemoryEnabledError" role="alert"></span>
+                <button type="button" class="btn btn-sm" id="astTopicMemoryEnabledRetry" hidden>Повторить</button>
+              </div>
+              <button type="button" class="btn btn-sm" id="clearTopicMemory" aria-haspopup="dialog" aria-controls="clearTopicsDialog" aria-describedby="astTopicMemoryStatus" disabled>Очистить память по темам</button>
             </div>
 
             <div class="form-row toggle-row" style="margin-top:12px; padding:10px 12px; border-radius:12px; background:var(--subtle); border:1px solid var(--border);">
@@ -1275,6 +1290,19 @@
                   <input type="checkbox" id="astWakeGuard" checked />
                 </div>
 
+                <div class="form-row dialog-option">
+                  <label class="toggle-row" for="astCallerVoiceLock">
+                    <span>Отвечать только позвавшему</span>
+                    <input type="checkbox" id="astCallerVoiceLock" checked aria-describedby="astCallerVoiceHint astCallerVoiceStatus" />
+                  </label>
+                  <div class="hint" id="astCallerVoiceHint">До конца диалога станция локально сравнивает новые реплики с голосом того, кто назвал имя ассистента. Это эксперимент, а не идентификация человека. При наложении голосов возможны ошибки и пропуски реплик.</div>
+                  <div class="hint" id="astCallerVoiceStatus" role="status">Ожидание данных…</div>
+                  <div class="save-receipt">
+                    <span id="astCallerVoiceLockError" role="alert"></span>
+                    <button type="button" class="btn btn-sm" id="astCallerVoiceLockRetry" hidden>Повторить</button>
+                  </div>
+                </div>
+
                 <div class="form-row toggle-row">
                   <div>
                     <label for="astGigaEzhEn">Активация «Гига Ёж» (Сбер GigaEdge, офлайн)</label>
@@ -1397,12 +1425,13 @@
                   <div class="form-row">
                     <label for="astVoiceBargeIn">Голосовое перебивание агента</label>
                     <select id="astVoiceBargeIn" aria-describedby="astVoiceBargeInHint">
+                      <option value="name" selected>Только по имени</option>
                       <option value="smart">Умное</option>
                       <option value="full">Полное</option>
-                      <option value="commands" selected>По командам</option>
+                      <option value="commands">По имени и командам</option>
                       <option value="off">Выкл.</option>
                     </select>
-                    <div class="hint" id="astVoiceBargeInHint" aria-live="polite">Команды остановки: «стоп», «замолчи», «хватит». Перебивание словом «Алиса» пока ненадёжно.</div>
+                    <div class="hint" id="astVoiceBargeInHint" aria-live="polite"></div>
                   </div>
                   <div class="form-row" id="astVoiceBargeInSensRow" hidden>
                     <label for="astVoiceBargeInSens">Чувствительность умного перебивания</label>
@@ -3281,6 +3310,15 @@
     </div>
   </div>
 
+  <dialog class="panel-sheet" id="clearTopicsDialog" aria-labelledby="clearTopicsTitle" aria-describedby="clearTopicsHint">
+    <div class="row-between"><h2 id="clearTopicsTitle">Очистить память по темам?</h2></div>
+    <p id="clearTopicsHint">Все темы текущего профиля будут удалены без возможности восстановления. Обычные заметки останутся.</p>
+    <div id="clearTopicsError" role="alert"></div>
+    <div class="btn-row">
+      <button type="button" class="btn" data-close autofocus>Отмена</button>
+      <button type="button" class="btn btn-danger" id="confirmClearTopics">Удалить темы</button>
+    </div>
+  </dialog>
   <dialog id="volumeDialog" aria-labelledby="volumeHeading">
     <div class="vol-sheet">
       <div class="vol-title">

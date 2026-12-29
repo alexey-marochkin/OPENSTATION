@@ -8,6 +8,8 @@
 #include "assistant/local_commands.hpp"
 #include "assistant/quick_commands.hpp"
 #include "assistant/conversation_context.hpp"
+#include "assistant/topic_session.hpp"
+#include "assistant/caller_voice.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include "assistant/barge_onset_buffer.hpp"
 #include "assistant/silero_barge_vad.hpp"
@@ -99,6 +101,8 @@ struct AssistantCallbacks {
     std::function<void()> on_geo_blocked;
     // Triggered when local Sherpa KWS hears the wake word while mode == "wyoming".
     std::function<bool()> on_wyoming_wake;
+    // Отдельное от публичной конфигурации хранилище; пустой путь — только ОЗУ.
+    std::string topic_memory_path;
 };
 
 struct DialogEntry {
@@ -144,6 +148,8 @@ public:
     bool send_text_prompt(const std::string& text, const std::string& display_text = "");
     void local_speech_done(uint64_t id) { { std::lock_guard<std::mutex> lk(tx_mu_); speech_done_.store(id); } tx_cv_.notify_all(); }
     void clear_dialog();
+    // Явная очистка тем текущего либо удаляемого профиля, независимо от обычных заметок.
+    bool clear_topic_memory(const std::string& listener = {}) { return topics_.clear(listener); }
     bool announce_update(const std::string& text);
     void invalidate_warm_gemini(bool reset_backoff = false);
     void invalidate_chatgpt_standby() { oauth_standby_.invalidate(); }
@@ -188,6 +194,11 @@ private:
         uint64_t end_sample = 0;
         uint64_t epoch = 0;
     };
+    // Берём только отрезок до детекции, без последующей речи в очереди KWS.
+    std::vector<int16_t> wake_voice_sample(uint64_t detected_end, const RecoveredWake* recovered);
+    // Отсеиваем посторонний голос в предзаписи тем же фильтром, что и при живом захвате.
+    void filter_buffered_audio(std::vector<int16_t>& pcm);
+    void reset_caller();
     // Last OpenAI session telemetry exposed in GET /api/status (empty counters until first session).
     struct OpenAiDiag {
         uint64_t responses = 0, tool_calls = 0, barges = 0, truncates = 0;
@@ -317,6 +328,9 @@ private:
     std::atomic<int64_t> last_voice_ms_{0};
     mutable std::mutex speaker_mu_;
     SpeakerClassifier speaker_classifier_;
+    std::mutex caller_mu_;
+    CallerVoice caller_voice_;
+    std::atomic<bool> caller_bound_{false};
     std::atomic<bool> remote_turn_{false};
     std::atomic<bool> remote_recording_{false};
     std::atomic<bool> remote_end_pending_{false};
@@ -334,6 +348,7 @@ private:
     std::mutex hist_mu_;
     std::deque<DialogEntry> history_;
     ConversationContext conversation_;
+    TopicSession topics_;
     std::atomic<bool> compacting_{false};
     std::atomic<bool> compact_abort_{false};
     std::mutex compact_mu_;

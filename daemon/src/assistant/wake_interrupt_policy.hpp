@@ -50,14 +50,19 @@ inline bool allow_voice_reply_tail(bool idle, bool playback, bool commands_enabl
 
 enum class WakeKeywordAction { Ignore, Start, Interrupt, Stop };
 
-// KWS has already checked the playback reference. A timestamp that deliberately
-// freezes during TTS cannot be evidence against a newly recognized user keyword.
+// Выбирает действие по распознанному имени или стоп-слову с учётом состояния ответа и будильника.
+// При name_only=true отдельные стоп-слова подавляются во время ответа/сессии, но продолжают
+// останавливать звонящий будильник или таймер вне ответа (idle && !reply_pending).
 inline WakeKeywordAction wake_keyword_action(bool stop_word, bool wake_enabled,
                                              bool interrupt_enabled, bool idle,
                                              bool reply_pending,
-                                             bool alarm_ringing = false) {
+                                             bool alarm_ringing = false,
+                                             bool name_only = false) {
     if (stop_word) {
-        if (alarm_ringing) return WakeKeywordAction::Stop;
+        if (alarm_ringing && (!name_only || (idle && !reply_pending))) {
+            return WakeKeywordAction::Stop;
+        }
+        if (name_only) return WakeKeywordAction::Ignore;
         return (!idle || reply_pending) && interrupt_enabled ? WakeKeywordAction::Stop : WakeKeywordAction::Ignore;
     }
     if (!wake_enabled) return WakeKeywordAction::Ignore;

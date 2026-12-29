@@ -20,6 +20,7 @@
 #include "utils/json_min.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +46,8 @@ constexpr size_t kMaxToolOutputBytes = 64 * 1024;
 // Barge-in turn: response.create waits for the server transcript of the committed item. When it
 // does not arrive in time (slow, disabled) the response is created anyway.
 constexpr int kTranscriptGateMs = 5000;
+// Короткое ожидание финального ASR на ручном commit для выбора темы до response.create (fail-open без темы).
+constexpr int kTopicTranscriptWaitMs = 1200;
 
 bool model_allowed(const std::string& model);
 // Strips a pasted "Bearer " prefix and every byte outside 0x21..0x7E (the key
@@ -89,6 +92,8 @@ struct SessionParams {
     json::Value tools;                  // already converted Realtime tools
     std::vector<std::string> keywords;  // transcription keywords (cleaned inside)
     std::string event_id_prefix = "evt";
+    // Выбирает готовый цитируемый контекст одной темы по финальной фразе пользователя (или пустую строку).
+    std::function<std::string(const std::string&)> topic_context;
 };
 
 struct ItemLedger {
@@ -166,7 +171,11 @@ public:
     bool tools_pending() const { return !pending_calls_.empty() || tools_running_; }
     bool appended() const { return appended_; }
     int64_t appended_ms() const { return appended_ms_; }
-    bool transcript_gate_pending() const { return transcript_gate_; }
+    bool transcript_gate_pending() const { return transcript_wait_ == TranscriptWait::EchoGate; }
+    // Возвращает true, пока негейтированная реплика кратко ждёт финальный ASR для выбора темы.
+    bool topic_wait_pending() const { return transcript_wait_ == TranscriptWait::TopicOnly; }
+    // Сбрасывает активный и отложенный тематический контекст текущей сессии (например, при очистке памяти тем).
+    void clear_topic_context();
     void mark_tools_running(bool on) { tools_running_ = on; }
     int64_t expires_at() const { return expires_at_; }
     const std::string& last_error_detail() const { return last_error_detail_; }
@@ -174,6 +183,14 @@ public:
     void reset_resampler() { resampler_.reset(); }
 
 private:
+    enum class TranscriptWait {
+        None,
+        // Строгий фильтр эха для реплик после ответа (fail-closed, удаляет элемент при сбое/таймауте/пустоте/эхе).
+        EchoGate,
+        // Короткое ожидание финального ASR на ручном commit ради подбора темы (fail-open без темы).
+        TopicOnly,
+    };
+
     struct PendingCall {
         std::string call_id, name;
         json::Value args;
@@ -183,9 +200,14 @@ private:
     std::string next_event_id();
     void append(json::Value msg, std::vector<std::string>& tx);
     void send_create(std::vector<std::string>& tx);
-    // response.create now, or deferred to response.done / tool outputs while the conversation
-    // is busy (the server rejects a second concurrent response).
-    void request_response(std::vector<std::string>& tx);
+    // Запрашивает сводку темы у callback для непустой финальной фразы; пробельный результат считается пустым.
+    std::string resolve_topic_context(const std::string& user_text) const;
+    // Отправляет response.create сразу либо откладывает его до завершения активного ответа или инструментов.
+    // topic_context привязывается к ходу; watchdog_anchor_ms ограничивает общий response watchdog при старте сразу.
+    void request_response(std::vector<std::string>& tx, std::string topic_context = {},
+                          int64_t watchdog_anchor_ms = 0);
+    // Отправляет отложенный response.create с сохранённой темой хода и стартовой меткой created_ms.
+    void flush_deferred_create(int64_t created_ms, std::vector<std::string>& tx);
     // Transcript gate decision for the committed item: answer it, or delete it and hand the
     // turn back to the host (TurnDropped).
     std::vector<live::LiveEvent> resolve_transcript_gate(const std::string& transcript, int64_t now_ms,
@@ -196,7 +218,8 @@ private:
                                                  std::vector<std::string>& tx);
     std::vector<std::string> truncate_ledger(uint64_t written_r, const std::vector<ItemLedger>& ledger);
     void roll_ledger();
-    void discard_gated_input(std::vector<std::string>& tx);
+    // Удаляет или ставит в очередь удаления незапущенный голосовой ввод, ожидающий ASR до response.create.
+    void discard_pending_input(std::vector<std::string>& tx);
 
     SessionParams params_;
     Resampler16kTo24k resampler_;
@@ -236,11 +259,19 @@ private:
     std::string current_item_id_;
     int64_t done_with_calls_ms_ = 0;
     bool transcript_done_ = false;
-    // Transcript gate of a barge-in turn: commit sent, response.create withheld.
-    bool transcript_gate_ = false;
+    // Режим ожидания финального ASR после input_audio_buffer.commit до отправки response.create.
+    TranscriptWait transcript_wait_ = TranscriptWait::None;
     std::string dropped_user_item_id_; // ignore late transcription of a deleted turn
-    std::string gated_item_id_;
-    int64_t gate_commit_ms_ = 0;
+    // Идентификатор закоммиченного пользовательского элемента, ожидающего финальный ASR.
+    std::string pending_transcript_item_id_;
+    // Метка первого тика take_due (мс) после commit для отсчёта таймаута ожидания ASR.
+    int64_t wait_commit_ms_ = 0;
+    // Выбранная сводка темы текущего ответа, сохраняемая на все раунды инструментов этого ответа.
+    std::string active_topic_context_;
+    // Выбранная сводка темы для отложенного response.create (при defer_create_).
+    std::string deferred_topic_context_;
+    // Ограничитель старта response watchdog (мс), чтобы ожидание ASR не продлевало общий таймаут ответа.
+    int64_t response_watchdog_cap_ms_ = 0;
     // Transcripts of the current and the previous response: an echo of the reply transcribes
     // to these words.
     std::string output_text_;

@@ -2038,6 +2038,582 @@ void test_silent_command_history_is_completed() {
     assert(events[0].calls.size() == 1 && events[0].calls[0].id == "new_call");
 }
 
+// Проверяет send_text с topic_context: однократный вызов до response.create,
+// per-response response.instructions на все раунды инструментов и сброс на следующем вводе.
+void test_topic_context_send_text_and_tool_rounds() {
+    std::vector<std::string> seen_queries;
+    const std::string summary_a = "КОНТЕКСТ ТЕМЫ\n> Ремонт кухни: плитка заказана на пятницу.";
+    SessionParams p;
+    p.instructions = "Базовая системная инструкция.";
+    p.delivery = "natural";
+    p.topic_context = [&](const std::string& q) -> std::string {
+        seen_queries.push_back(q);
+        if (q.find("ремонт") != std::string::npos) return summary_a;
+        if (q.find("пробел") != std::string::npos) return "   \n\t  ";
+        return {};
+    };
+
+    // session.update не содержит тематических сводок.
+    Session s(p);
+    std::vector<std::string> init_tx;
+    s.on_server_frame(R"({"type":"session.created","event_id":"e1","session":{"id":"s1","expires_at":2000}})", 1000, init_tx);
+    assert(init_tx.size() == 1 && type_of(init_tx[0]) == "session.update");
+    const std::string session_instr = parse(init_tx[0]).get("session")->get("instructions")->as_str();
+    assert(session_instr.find(p.instructions) == 0);
+    assert(session_instr.find("МАНЕРА РЕЧИ") != std::string::npos);
+    assert(session_instr.find("Ремонт кухни") == std::string::npos);
+    assert(seen_queries.empty());
+
+    Fixture f(p);
+    f.sess.send_text("Что по ремонту кухни?", f.tx);
+    assert(seen_queries.size() == 1 && seen_queries[0] == "Что по ремонту кухни?");
+    assert(f.tx.size() == 2 && type_of(f.tx[0]) == "conversation.item.create" && type_of(f.tx[1]) == "response.create");
+    // Сводка не добавляется в conversation.item.create.
+    const std::string user_item_text = parse(f.tx[0]).get("item")->get("content")->arr_val[0].get("text")->as_str();
+    assert(user_item_text == "Что по ремонту кухни?");
+    assert(user_item_text.find("плитка") == std::string::npos);
+    // Сводка передаётся только через per-response response.instructions поверх базовой инструкции + voice_direction.
+    const Value create1 = parse(f.tx[1]);
+    assert(create1.get("response") && create1.get("response")->get("instructions"));
+    const std::string instr1 = create1.get("response")->get("instructions")->as_str();
+    assert(instr1.find(session_instr) == 0);
+    assert(instr1.find(summary_a) != std::string::npos);
+
+    // Два последовательных раунда инструментов внутри одного ответа сохраняют ту же сводку без повторного callback.
+    f.feed(response_created("resp_t1"));
+    f.feed(function_call_done("resp_t1", "call_1", "get_calendar", R"({"day":"friday"})"));
+    assert(f.feed(response_done("resp_t1", "completed")).empty());
+    auto evs = f.tick(f.now + 10);
+    assert(signature(evs) == "tool_calls");
+    f.tx.clear();
+    f.sess.send_tool_results({{"call_1", Value::make_str("доставка в 14:00")}}, true, f.tx);
+    assert(seen_queries.size() == 1);
+    assert(f.tx.size() == 2 && type_of(f.tx[1]) == "response.create");
+    const std::string instr2 = parse(f.tx[1]).get("response")->get("instructions")->as_str();
+    assert(instr2 == instr1);
+
+    f.feed(response_created("resp_t2"));
+    f.feed(function_call_done("resp_t2", "call_2", "manage_timer", R"({"seconds":30})"));
+    assert(f.feed(response_done("resp_t2", "completed")).empty());
+    evs = f.tick(f.now + 20);
+    assert(signature(evs) == "tool_calls");
+    f.tx.clear();
+    f.sess.send_tool_results({{"call_2", Value::make_str("ok")}}, true, f.tx);
+    assert(seen_queries.size() == 1);
+    assert(f.tx.size() == 2 && parse(f.tx[1]).get("response")->get("instructions")->as_str() == instr1);
+
+    // Финальное завершение ответа сбрасывает контекст.
+    f.feed(response_created("resp_t3"));
+    f.tx.clear();
+    evs = f.feed(response_done("resp_t3", "completed"));
+    assert(signature(evs) == "turn_done" && f.tx.empty());
+
+    // Новый ввод без подходящей темы идёт без response.instructions (старая тема не протекает).
+    f.sess.send_text("Который час?", f.tx);
+    assert(seen_queries.size() == 2 && seen_queries[1] == "Который час?");
+    assert(f.tx.size() == 2 && type_of(f.tx[1]) == "response.create");
+    assert(!parse(f.tx[1]).get("response"));
+    f.feed(response_created("resp_t4"));
+    f.feed(response_done("resp_t4", "completed"));
+
+    // Пробельный ответ callback считается пустым и не добавляет response.instructions.
+    f.tx.clear();
+    f.sess.send_text("пробелы", f.tx);
+    assert(seen_queries.size() == 3);
+    assert(!parse(f.tx[1]).get("response"));
+    f.feed(response_created("resp_t5"));
+    f.feed(response_done("resp_t5", "completed"));
+
+    // Пустой/пробельный ввод не вызывает callback и не применяет старую тему.
+    f.tx.clear();
+    f.sess.send_text("   \t  ", f.tx);
+    assert(seen_queries.size() == 3);
+    assert(f.tx.size() == 2 && !parse(f.tx[1]).get("response"));
+    f.feed(response_created("resp_t6"));
+    f.feed(response_done("resp_t6", "completed"));
+
+    // continue_turn=false в send_tool_results тоже сбрасывает активную тему.
+    f.tx.clear();
+    f.sess.send_text("про ремонт ещё раз", f.tx);
+    assert(seen_queries.size() == 4 && parse(f.tx[1]).get("response"));
+    f.feed(response_created("resp_t7"));
+    f.feed(function_call_done("resp_t7", "call_3", "music_control", R"({"action":"pause"})"));
+    f.feed(response_done("resp_t7", "completed"));
+    f.tick(f.now + 30);
+    f.tx.clear();
+    f.sess.send_tool_results({{"call_3", Value::make_str("ok")}}, false, f.tx);
+    assert(f.tx.size() == 1 && !f.sess.response_active());
+    f.tx.clear();
+    f.sess.send_text("   ", f.tx);
+    assert(seen_queries.size() == 4 && !parse(f.tx[1]).get("response"));
+}
+
+// Проверяет первую негейтированную реплику с topic_context: ожидание финального ASR,
+// fallback при таймауте/сбое/пустоте/отключённом ASR и сохранение общего response watchdog.
+void test_topic_context_first_turn_asr_wait_and_fallbacks() {
+    const std::vector<int16_t> pcm(1600, 0);
+    const std::string summary_a = "КОНТЕКСТ ТЕМЫ\n> Дача: насос подключён к линии 2.";
+    const std::string summary_b = "КОНТЕКСТ ТЕМЫ\n> Поездка: вылет в субботу в 09:00.";
+
+    // Штатный путь: короткое ожидание финального ASR, один вызов callback до response.create,
+    // дубликаты и старые item_id не вызывают callback повторно.
+    {
+        std::vector<std::string> seen;
+        SessionParams p;
+        p.instructions = "База.";
+        p.delivery = "calm";
+        p.topic_context = [&](const std::string& q) -> std::string {
+            seen.push_back(q);
+            if (q.find("дач") != std::string::npos) return summary_a;
+            if (q.find("поезд") != std::string::npos) return summary_b;
+            return {};
+        };
+        Fixture f(p);
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, /*gate_on_transcript=*/false));
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "input_audio_buffer.commit");
+        assert(!f.sess.response_active() && !f.sess.transcript_gate_pending() && f.sess.topic_wait_pending());
+        assert(f.sess.diag().gated_turns == 0);
+        f.tx.clear();
+
+        f.feed(input_committed("user_1"));
+        // Промежуточные delta не вызывают callback и не отправляют response.create.
+        auto evs = f.feed(transcription("delta", "user_1", "Что на даче"));
+        assert(signature(evs) == "user_text_delta" && !evs[0].user_text_final);
+        assert(seen.empty() && f.tx.empty() && f.sess.topic_wait_pending());
+
+        // Финальный ASR -> ровно 1 вызов callback до response.create с response.instructions.
+        evs = f.feed(transcription("completed", "user_1", "Что на даче с насосом?"));
+        assert(signature(evs) == "user_text_delta" && evs[0].user_text_final && evs[0].item_id == "user_1");
+        assert(seen.size() == 1 && seen[0] == "Что на даче с насосом?");
+        assert(!f.sess.topic_wait_pending() && f.sess.response_active());
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "response.create");
+        const std::string instr = parse(f.tx[0]).get("response")->get("instructions")->as_str();
+        assert(instr.find("База.") == 0 && instr.find("МАНЕРА РЕЧИ") != std::string::npos);
+        assert(instr.find(summary_a) != std::string::npos);
+        assert(f.sess.last_error_detail().find("насос") == std::string::npos);
+
+        // Дубликат completed для того же item_id игнорируется.
+        f.tx.clear();
+        assert(f.feed(transcription("completed", "user_1", "Что на даче с насосом?")).empty());
+        assert(seen.size() == 1 && f.tx.empty());
+        f.feed(response_created("resp_1"));
+        f.feed(response_done("resp_1", "completed"));
+
+        // Таймаут kTopicTranscriptWaitMs: fallback без контекста (старая тема summary_a не применяется),
+        // запоздалый транскрипт не вызывает callback, общий response watchdog (30 s) НЕ продлевается.
+        f.tx.clear();
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "input_audio_buffer.commit");
+        assert(f.sess.topic_wait_pending());
+        f.tx.clear();
+        f.feed(input_committed("user_2"));
+        assert(f.tick(5000).empty() && f.tx.empty());
+        assert(f.tick(5000 + openstation::openai_rt::kTopicTranscriptWaitMs - 1).empty() && f.tx.empty());
+        assert(f.tick(5000 + openstation::openai_rt::kTopicTranscriptWaitMs).empty());
+        assert(!f.sess.topic_wait_pending() && f.sess.response_active());
+        assert(seen.size() == 1);
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "response.create" && !parse(f.tx[0]).get("response"));
+        assert(f.sess.last_error_detail().find("насос") == std::string::npos);
+        assert(f.sess.last_error_detail().find("дача") == std::string::npos);
+
+        // Запоздалый транскрипт после таймаута отдаёт UserTextDelta, но не вызывает callback.
+        f.tx.clear();
+        evs = f.feed(transcription("completed", "user_2", "Что про поездку?"));
+        assert(signature(evs) == "user_text_delta" && evs[0].user_text_final);
+        assert(seen.size() == 1 && f.tx.empty());
+
+        // Даже если response.created пришёл позже ожидания ASR, 30-секундный watchdog считается от t=5000.
+        f.now = 5000 + openstation::openai_rt::kTopicTranscriptWaitMs + 300;
+        f.feed(response_created("resp_2"));
+        f.tx.clear();
+        assert(f.tick(5000 + openstation::openai_rt::kResponseWatchdogMs - 1).empty() && f.tx.empty());
+        evs = f.tick(5000 + openstation::openai_rt::kResponseWatchdogMs);
+        assert(signature(evs) == "error|interrupted");
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "response.cancel");
+    }
+
+    // Сбой ASR (transcription.failed): мгновенный fallback без ожидания таймера и без темы.
+    {
+        int calls = 0;
+        SessionParams p;
+        p.topic_context = [&](const std::string&) { ++calls; return summary_a; };
+        Fixture f(p);
+        // Сначала ход с темой, чтобы проверить отсутствие переноса старой темы.
+        f.sess.send_text("про дачу", f.tx);
+        assert(calls == 1 && parse(f.tx[1]).get("response"));
+        f.feed(response_created("r1"));
+        f.feed(response_done("r1", "completed"));
+
+        f.tx.clear();
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        assert(f.sess.topic_wait_pending());
+        f.tx.clear();
+        f.feed(input_committed("u_fail"));
+        assert(f.tick(2000).empty() && f.tx.empty());
+        auto evs = f.feed(R"({"type":"conversation.item.input_audio_transcription.failed","item_id":"u_fail","error":{"code":"audio_unintelligible","message":"nope"}})");
+        assert(evs.empty() && !f.sess.topic_wait_pending() && f.sess.response_active());
+        assert(calls == 1);
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "response.create" && !parse(f.tx[0]).get("response"));
+        // Watchdog ограничен моментом t=2000.
+        f.tx.clear();
+        assert(f.tick(2000 + openstation::openai_rt::kResponseWatchdogMs - 1).empty());
+        assert(signature(f.tick(2000 + openstation::openai_rt::kResponseWatchdogMs)) == "error|interrupted");
+    }
+
+    // Пустой/пробельный транскрипт на негейтированной реплике: fallback без вызова callback и без темы.
+    {
+        int calls = 0;
+        SessionParams p;
+        p.topic_context = [&](const std::string&) { ++calls; return summary_a; };
+        Fixture f(p);
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        f.tx.clear();
+        f.feed(input_committed("u_blank"));
+        auto evs = f.feed(transcription("completed", "u_blank", "   \n "));
+        assert(evs.empty() && calls == 0 && !f.sess.topic_wait_pending() && f.sess.response_active());
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "response.create" && !parse(f.tx[0]).get("response"));
+    }
+
+    // Отклонённый commit в TopicOnly: нет нового аудиоэлемента -> TurnDropped, без response.create и callback.
+    {
+        int calls = 0;
+        SessionParams p;
+        p.topic_context = [&](const std::string&) { ++calls; return summary_a; };
+        Fixture f(p);
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        const std::string commit_id = parse(f.tx[0]).get("event_id")->as_str();
+        f.tx.clear();
+        auto evs = f.feed(error_frame("invalid_request_error", "input_audio_buffer_commit_empty",
+                                      "empty", nullptr, commit_id.c_str()));
+        assert(signature(evs) == "turn_dropped|error");
+        assert(calls == 0 && !f.sess.topic_wait_pending() && !f.sess.response_active() && f.tx.empty());
+    }
+
+    // transcription=false: голосовой ход не ждёт ASR, не вызывает callback и не применяет старую тему.
+    {
+        int calls = 0;
+        SessionParams p;
+        p.transcription = false;
+        p.topic_context = [&](const std::string&) { ++calls; return summary_a; };
+        Fixture f(p);
+        f.sess.send_text("про дачу", f.tx);
+        assert(calls == 1 && parse(f.tx[1]).get("response"));
+        f.feed(response_created("r1"));
+        f.feed(response_done("r1", "completed"));
+
+        f.tx.clear();
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        assert(calls == 1 && !f.sess.topic_wait_pending() && f.sess.response_active());
+        assert(f.tx.size() == 2 && type_of(f.tx[0]) == "input_audio_buffer.commit" &&
+               type_of(f.tx[1]) == "response.create" && !parse(f.tx[1]).get("response"));
+    }
+}
+
+// Проверяет строгий echo-gate (gated followup) при включённом topic_context:
+// эхо/пустота/сбой/таймаут по-прежнему fail-closed без вызова callback; принятый ASR выбирает новую тему.
+void test_topic_context_gated_followup_echo_protection() {
+    const std::vector<int16_t> pcm(1600, 0);
+    const std::string summary_old = "КОНТЕКСТ ТЕМЫ\n> Старая тема: секретный код альфа.";
+    const std::string summary_new = "КОНТЕКСТ ТЕМЫ\n> Проект дом: кровля готова.";
+    std::vector<std::string> seen;
+
+    SessionParams p;
+    p.instructions = "Инструкция.";
+    p.topic_context = [&](const std::string& q) -> std::string {
+        seen.push_back(q);
+        if (q.find("старая") != std::string::npos) return summary_old;
+        if (q.find("проект дом") != std::string::npos) return summary_new;
+        return {};
+    };
+
+    Fixture f(p);
+    f.sess.send_text("старая тема", f.tx);
+    assert(seen.size() == 1);
+    f.feed(response_created("r1"));
+    f.feed(text_delta("response.output_audio_transcript.delta", "r1", "Свет на кухне уже включён"));
+    f.feed(response_done("r1", "completed"));
+
+    // 1. Эхо ответа -> item удалён, TurnDropped, callback не вызывается.
+    f.tx.clear();
+    f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+    f.tx.clear();
+    assert(f.sess.end_turn(f.tx, /*gate_on_transcript=*/true));
+    assert(f.sess.transcript_gate_pending() && !f.sess.topic_wait_pending());
+    f.tx.clear();
+    f.feed(input_committed("u_echo"));
+    assert(f.feed(transcription("delta", "u_echo", "Свет на кухне")).empty());
+    auto evs = f.feed(transcription("completed", "u_echo", "Свет на кухне уже включён"));
+    assert(signature(evs) == "turn_dropped" && seen.size() == 1);
+    assert(f.tx.size() == 1 && type_of(f.tx[0]) == "conversation.item.delete" && !f.sess.response_active());
+
+    // 2. Пустой транскрипт -> fail-closed, callback не вызывается.
+    f.tx.clear();
+    f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+    f.tx.clear();
+    assert(f.sess.end_turn(f.tx, true));
+    f.tx.clear();
+    f.feed(input_committed("u_empty"));
+    evs = f.feed(transcription("completed", "u_empty", "  "));
+    assert(signature(evs) == "turn_dropped" && seen.size() == 1);
+    assert(f.tx.size() == 1 && type_of(f.tx[0]) == "conversation.item.delete");
+
+    // 3. Сбой ASR -> fail-closed, callback не вызывается.
+    f.tx.clear();
+    f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+    f.tx.clear();
+    assert(f.sess.end_turn(f.tx, true));
+    f.tx.clear();
+    f.feed(input_committed("u_err"));
+    evs = f.feed(R"({"type":"conversation.item.input_audio_transcription.failed","item_id":"u_err","error":{"code":"audio_unintelligible","message":"bad"}})");
+    assert(signature(evs) == "turn_dropped" && seen.size() == 1);
+    assert(f.tx.size() == 1 && type_of(f.tx[0]) == "conversation.item.delete");
+
+    // 4. Таймаут строгого gate — именно kTranscriptGateMs (не ослаблен до kTopicTranscriptWaitMs), fail-closed.
+    f.tx.clear();
+    f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+    f.tx.clear();
+    assert(f.sess.end_turn(f.tx, true));
+    f.tx.clear();
+    f.feed(input_committed("u_to"));
+    assert(f.tick(4000).empty());
+    assert(f.tick(4000 + openstation::openai_rt::kTopicTranscriptWaitMs).empty());
+    assert(f.sess.transcript_gate_pending() && f.tx.empty());
+    evs = f.tick(4000 + openstation::openai_rt::kTranscriptGateMs);
+    assert(signature(evs) == "turn_dropped" && seen.size() == 1);
+    assert(f.tx.size() == 1 && type_of(f.tx[0]) == "conversation.item.delete");
+
+    // 5. Реальная новая фраза пользователя -> callback вызван 1 раз, выбрана только новая тема без старой.
+    f.tx.clear();
+    f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+    f.tx.clear();
+    assert(f.sess.end_turn(f.tx, true));
+    f.tx.clear();
+    f.feed(input_committed("u_real"));
+    evs = f.feed(transcription("completed", "u_real", "А что по проект дом?"));
+    assert(signature(evs) == "user_text_delta" && evs[0].user_text_final);
+    assert(seen.size() == 2 && seen[1] == "А что по проект дом?");
+    assert(f.tx.size() == 1 && type_of(f.tx[0]) == "response.create");
+    const std::string instr = parse(f.tx[0]).get("response")->get("instructions")->as_str();
+    assert(instr.find(summary_new) != std::string::npos);
+    assert(instr.find(summary_old) == std::string::npos);
+    assert(f.sess.last_error_detail().find("секретный") == std::string::npos);
+    assert(f.sess.last_error_detail().find("кровля") == std::string::npos);
+}
+
+// Проверяет сброс тематического контекста при отмене/очистке, корректность defer_create_ и работу с server_vad.
+void test_topic_context_cancel_clear_defer_and_server_vad() {
+    const std::vector<int16_t> pcm(1600, 0);
+    const std::string summary_a = "КОНТЕКСТ ТЕМЫ\n> Тема А: секрет-А.";
+    const std::string summary_b = "КОНТЕКСТ ТЕМЫ\n> Тема Б: секрет-Б.";
+
+    // 1. Отмена (on_local_barge_in / cancel_response) во время TopicOnly удаляет элемент и не вызывает callback на позднем ASR.
+    for (bool via_cancel : {false, true}) {
+        int calls = 0;
+        SessionParams p;
+        p.topic_context = [&](const std::string&) { ++calls; return summary_a; };
+        Fixture f(p);
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        f.tx.clear();
+        f.feed(input_committed("u_abort"));
+        assert(f.sess.topic_wait_pending());
+        if (via_cancel) f.sess.cancel_response(f.tx);
+        else f.sess.on_local_barge_in_played(0, 0, false, f.tx);
+        assert(!f.sess.topic_wait_pending() && calls == 0);
+        assert(item_ops(f.tx, "conversation.item.delete") == std::vector<std::string>{"u_abort"});
+        f.tx.clear();
+        assert(f.feed(transcription("completed", "u_abort", "поздний текст")).empty());
+        assert(calls == 0 && f.tx.empty());
+    }
+
+    // 1б. Отмена/замещение TopicOnly ДО прихода input_audio_buffer.committed:
+    // старый commit удаляется по приходе, его поздний ASR не вызывает callback и не мешает новому ходу.
+    {
+        std::vector<std::string> seen;
+        SessionParams p;
+        p.instructions = "База.";
+        p.topic_context = [&](const std::string& q) -> std::string {
+            seen.push_back(q);
+            return q.find("второй") != std::string::npos ? summary_b : summary_a;
+        };
+        Fixture f(p);
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        assert(f.sess.topic_wait_pending());
+        // Замещаем вторым негейтированным ходом до input_audio_buffer.committed первого.
+        f.tx.clear();
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        assert(!f.sess.transcript_gate_pending() && f.sess.topic_wait_pending());
+        f.tx.clear();
+        f.feed(input_committed("expired_first"));
+        assert(item_ops(f.tx, "conversation.item.delete") == std::vector<std::string>{"expired_first"});
+        assert(f.feed(transcription("completed", "expired_first", "первый текст")).empty());
+        assert(seen.empty() && f.sess.topic_wait_pending());
+        f.tx.clear();
+        f.feed(input_committed("fresh_second"));
+        auto evs = f.feed(transcription("completed", "fresh_second", "второй текст"));
+        assert(signature(evs) == "user_text_delta" && seen.size() == 1 && seen[0] == "второй текст");
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "response.create");
+        const std::string instr = parse(f.tx[0]).get("response")->get("instructions")->as_str();
+        assert(instr.find(summary_b) != std::string::npos && instr.find(summary_a) == std::string::npos);
+    }
+
+    // 2. Отложенный response.create (defer_create_) переносит тему нового хода (или пустую), а не отменённого ответа.
+    for (bool new_turn_has_topic : {true, false}) {
+        int calls = 0;
+        SessionParams p;
+        p.instructions = "База.";
+        p.topic_context = [&](const std::string& q) -> std::string {
+            ++calls;
+            if (q.find("первый") != std::string::npos) return summary_a;
+            if (new_turn_has_topic && q.find("второй") != std::string::npos) return summary_b;
+            return {};
+        };
+        Fixture f(p);
+        f.sess.send_text("первый вопрос", f.tx);
+        assert(calls == 1 && parse(f.tx[1]).get("response"));
+        f.feed(response_created("r_old"));
+        f.tx.clear();
+        f.sess.on_local_barge_in(0, 0, 0, f.tx);
+        assert(f.sess.cancel_pending() && count_type(f.tx, "response.cancel") == 1);
+        // Пока r_old ещё отменяется, приходит новый голосовой ход.
+        f.tx.clear();
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, true));
+        f.tx.clear();
+        f.feed(input_committed("u_next"));
+        auto evs = f.feed(transcription("completed", "u_next", "второй вопрос"));
+        assert(signature(evs) == "user_text_delta" && calls == 2 && f.tx.empty()); // deferred
+        // После отмены r_old уходит отложенный response.create строго с контекстом второго хода.
+        assert(f.feed(response_done("r_old", "cancelled")).empty());
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "response.create" && calls == 2);
+        const Value create = parse(f.tx[0]);
+        if (new_turn_has_topic) {
+            const std::string instr = create.get("response")->get("instructions")->as_str();
+            assert(instr.find(summary_b) != std::string::npos);
+            assert(instr.find(summary_a) == std::string::npos);
+        } else {
+            assert(!create.get("response"));
+        }
+    }
+
+    // 2б. Ошибка conversation_already_has_active_response не переносит старую тему в уже отложенный
+    // ход с пустой сводкой, но сохраняет тему только что отклонённого response.create при !defer_create_.
+    {
+        SessionParams p;
+        p.instructions = "База.";
+        p.topic_context = [&](const std::string& q) -> std::string {
+            return q.find("тема") != std::string::npos ? summary_a : std::string();
+        };
+        // Уже есть отложенный ход с пустой сводкой -> старая тема не должна в него переехать.
+        Fixture f(p);
+        f.sess.send_text("старая тема", f.tx);
+        const std::string create_evt = event_id_of(f.tx, "response.create");
+        f.feed(response_created("r_busy"));
+        f.tx.clear();
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, true));
+        f.tx.clear();
+        f.feed(input_committed("u_plain"));
+        assert(signature(f.feed(transcription("completed", "u_plain", "обычный вопрос"))) == "user_text_delta");
+        assert(f.tx.empty()); // defer_create_ с пустой сводкой
+        f.feed(error_frame("invalid_request_error", "conversation_already_has_active_response",
+                           "active", "response.create", create_evt.c_str()));
+        f.tx.clear();
+        auto evs = f.feed(response_done("r_busy", "completed"));
+        assert(signature(evs) == "turn_done" && f.tx.size() == 1 && type_of(f.tx[0]) == "response.create");
+        assert(!parse(f.tx[0]).get("response"));
+
+        // !defer_create_ и ошибка именно на наш последний response.create -> тема сохраняется для повтора.
+        Fixture g(p);
+        g.sess.send_text("нужная тема", g.tx);
+        const std::string retry_evt = event_id_of(g.tx, "response.create");
+        g.tx.clear();
+        g.feed(error_frame("invalid_request_error", "conversation_already_has_active_response",
+                           "active", "response.create", retry_evt.c_str()));
+        g.feed(response_created("r_server"));
+        g.tx.clear();
+        evs = g.feed(response_done("r_server", "completed"));
+        assert(signature(evs) == "turn_done" && g.tx.size() == 1 && type_of(g.tx[0]) == "response.create");
+        assert(parse(g.tx[0]).get("response")->get("instructions")->as_str().find(summary_a) != std::string::npos);
+    }
+
+    // 3. clear_input_buffer не ломает сохранение темы в активном tool round; clear_topic_context() сбрасывает её.
+    {
+        int calls = 0;
+        SessionParams p;
+        p.instructions = "База.";
+        p.topic_context = [&](const std::string&) { ++calls; return summary_a; };
+        Fixture f(p);
+        f.sess.send_text("спроси инструмент", f.tx);
+        assert(calls == 1);
+        f.feed(response_created("r_tool"));
+        f.feed(function_call_done("r_tool", "c1", "get_weather", "{}"));
+        f.feed(response_done("r_tool", "completed"));
+        assert(signature(f.tick(f.now + 10)) == "tool_calls");
+        f.tx.clear();
+        f.sess.clear_input_buffer(f.tx);
+        assert(f.tx.size() == 1 && type_of(f.tx[0]) == "input_audio_buffer.clear");
+        f.tx.clear();
+        f.sess.send_tool_results({{"c1", Value::make_str("ясно")}}, true, f.tx);
+        assert(calls == 1 && parse(f.tx[1]).get("response")->get("instructions")->as_str().find(summary_a) != std::string::npos);
+
+        // Явная очистка контекста (например, очистка памяти тем во время раунда инструментов).
+        f.feed(response_created("r_tool2"));
+        f.feed(function_call_done("r_tool2", "c2", "clear_topics", "{}"));
+        f.feed(response_done("r_tool2", "completed"));
+        assert(signature(f.tick(f.now + 20)) == "tool_calls");
+        f.sess.clear_topic_context();
+        f.tx.clear();
+        f.sess.send_tool_results({{"c2", Value::make_str("cleared")}}, true, f.tx);
+        assert(calls == 1 && !parse(f.tx[1]).get("response"));
+    }
+
+    // 4. server_vad: негейтированный end_turn не зависает в TopicOnly, не переносит старую тему
+    // и не вызывает callback на спонтанном/позднем ASR; send_text по-прежнему работает.
+    {
+        int calls = 0;
+        SessionParams p;
+        p.turn_mode = "server_vad";
+        p.topic_context = [&](const std::string&) { ++calls; return summary_a; };
+        Fixture f(p);
+        f.sess.send_text("текст в server_vad", f.tx);
+        assert(calls == 1 && parse(f.tx[1]).get("response"));
+        f.feed(response_created("r_sv1"));
+        f.feed(response_done("r_sv1", "completed"));
+
+        f.tx.clear();
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, false));
+        assert(!f.sess.topic_wait_pending() && f.sess.response_active());
+        assert(f.tx.size() == 2 && type_of(f.tx[0]) == "input_audio_buffer.commit" &&
+               type_of(f.tx[1]) == "response.create" && !parse(f.tx[1]).get("response"));
+        f.tx.clear();
+        f.feed(input_committed("sv_item"));
+        auto evs = f.feed(transcription("completed", "sv_item", "поздний серверный транскрипт"));
+        assert(signature(evs) == "user_text_delta" && calls == 1 && f.tx.empty());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2065,6 +2641,10 @@ int main() {
     test_completed_playback_interruption();
     test_completion_races_name_interrupt();
     test_silent_command_history_is_completed();
+    test_topic_context_send_text_and_tool_rounds();
+    test_topic_context_first_turn_asr_wait_and_fallbacks();
+    test_topic_context_gated_followup_echo_protection();
+    test_topic_context_cancel_clear_defer_and_server_vad();
     std::printf("openai_realtime_test: OK\n");
     return 0;
 }

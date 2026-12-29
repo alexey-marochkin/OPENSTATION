@@ -389,6 +389,14 @@
     if (patch.openaiOauthStandby !== undefined && saved?.openaiOauthStandby !== patch.openaiOauthStandby) {
       throw new Error("Станция не подтвердила настройку фоновой сессии ChatGPT");
     }
+    if (patch.voiceBargeInMode !== undefined && saved?.voiceBargeInMode !== patch.voiceBargeInMode) {
+      throw new Error("Станция не подтвердила режим перебивания");
+    }
+    for (const field of ["callerVoiceLock", "topicMemoryEnabled"]) {
+      if (patch[field] !== undefined && saved?.[field] !== patch[field]) {
+        throw new Error("Станция не подтвердила настройку диалога");
+      }
+    }
     if (patch.openaiModel && saved?.openaiModel !== patch.openaiModel) {
       throw new Error("Станция не подтвердила выбранную модель OpenAI. Проверьте версию прошивки.");
     }
@@ -2928,6 +2936,7 @@
 
     applyAliceBanner(ast.state || "idle", ast, cfg.assistant);
     syncVoiceBargeIn(cfg.assistant, ast.smartBargeIn);
+    syncDialogOptions(cfg.assistant, ast.callerVoice, ast.topicMemory);
     if (!holidaySaving) renderHoliday(d.newYear, d.newYearMode ?? hw.newYearMode);
     const companion = $("tvCompanion");
     const companionMode = cfg.ledScreen?.tvCompanion || "always";
@@ -4011,14 +4020,67 @@
     });
   }
 
+  const dialogOptions = {astCallerVoiceLock: "callerVoiceLock", astTopicMemoryEnabled: "topicMemoryEnabled"};
+  for (const [id, field] of Object.entries(dialogOptions)) {
+    const toggle = $(id), retry = $(id + "Retry"), error = $(id + "Error");
+    // Меняем только выбранный флаг: сохранение других полей не должно включить память после ошибки.
+    toggle.onchange = retry.onclick = async () => {
+      if (toggle.disabled) return;
+      const focused = document.activeElement === toggle || document.activeElement === retry;
+      toggle.disabled = true;
+      retry.hidden = true;
+      error.textContent = "";
+      try {
+        const saved = await pushPartialConfig({assistant: {[field]: toggle.checked}});
+        if (!saved) {
+          error.textContent = "Настройка не сохранена.";
+          retry.hidden = false;
+        }
+      } finally {
+        toggle.disabled = false;
+        if (focused && document.activeElement === document.body) toggle.focus({preventScroll: true});
+      }
+    };
+  }
+
+  // Телеметрия не затирает неподтверждённый выбор. Показываем только состояния и счётчики.
+  function syncDialogOptions(cfg, voice, topics) {
+    if (cfg) {
+      for (const [id, field] of Object.entries(dialogOptions)) {
+        const toggle = $(id);
+        if (!toggle.disabled && $(id + "Retry").hidden) {
+          toggle.checked = typeof cfg[field] === "boolean" ? cfg[field] : toggle.defaultChecked;
+        }
+      }
+    }
+    if (voice) {
+      const status = $("astCallerVoiceStatus");
+      let text = !voice.enabled ? "Сравнение выключено" : voice.locked
+        ? "Голос закреплён до конца диалога" : "Сравнение включено · Голос пока не закреплён";
+      if (Number.isSafeInteger(voice.rejected)) text += ` · Отклонено: ${voice.rejected}`;
+      if (status.textContent !== text) status.textContent = text;
+    }
+    if (topics) {
+      const status = $("astTopicMemoryStatus");
+      const clear = $("clearTopicMemory");
+      let text = topics.enabled ? "Память включена" : "Память выключена";
+      if (Number.isSafeInteger(topics.count)) text += topics.count ? ` · Сохранено тем: ${topics.count}` : " · Сохранённых тем нет";
+      if (topics.enabled) text += topics.active ? " · Тема выбрана" : " · Нет активной темы";
+      if (status.textContent !== text) status.textContent = text;
+      const canClear = topics.active === true || (Number.isSafeInteger(topics.count) && topics.count > 0);
+      if (!canClear && document.activeElement === clear) $("astTopicMemoryEnabled").focus({preventScroll: true});
+      clear.disabled = !canClear;
+    }
+  }
+
   // Статус детектора приходит и без конфигурации, в том числе во время редактирования.
   function syncVoiceBargeIn(cfgAst, smartDiag) {
     if (cfgAst && canSyncAssistantChoice()) {
       const mode = $("astVoiceBargeIn");
       const sens = $("astVoiceBargeInSens");
       if (mode && document.activeElement !== mode && document.activeElement !== sens) {
-        mode.value = ["smart", "full", "commands", "off"].includes(cfgAst.voiceBargeInMode)
-          ? cfgAst.voiceBargeInMode : (cfgAst.voiceBargeIn === false ? "off" : "commands");
+        mode.value = ["name", "smart", "full", "commands", "off"].includes(cfgAst.voiceBargeInMode)
+          ? cfgAst.voiceBargeInMode : (cfgAst.voiceBargeIn === false ? "off" : "name");
       }
       if (sens && document.activeElement !== sens) {
         sens.value = ["low", "medium", "high"].includes(cfgAst.voiceBargeInSensitivity)
@@ -4036,12 +4098,13 @@
     if (assistantEnabled !== undefined) lastAssistantEnabled = assistantEnabled;
     const mode = $("astVoiceBargeIn")?.value;
     const hints = {
+      name: "Чтобы прервать ответ, назовите имя ассистента. Шум, разговоры рядом и отдельное «стоп» не прерывают ответ. Чтобы перебивать командами или речью, выберите другой режим.",
       smart: "Прерывание только при подтверждении человеческой речи (Silero VAD) с сохранением начала фразы. Бытовые шумы игнорируются; команды «стоп», «замолчи», «хватит» работают сразу.",
       full: "Прерывание при обнаружении речи. Риск остановки из-за эха. Команды: «стоп», «замолчи», «хватит».",
-      commands: "Команды остановки: «стоп», «замолчи», «хватит». Перебивание словом «Алиса» пока ненадёжно.",
+      commands: "Чтобы прервать ответ, назовите имя ассистента или скажите одну из команд: «стоп», «замолчи», «хватит».",
       off: "Голосовые прерывания отключены, включая команды остановки и обращение по имени во время ответа."
     };
-    let text = hints[mode] || hints.commands;
+    let text = hints[mode] || hints.name;
     if (mode === "smart" && lastAssistantEnabled && lastSmartBargeDiag?.vadReady === false) {
       text += " Сейчас детектор речи недоступен — активны только команды остановки.";
     }
@@ -4324,6 +4387,52 @@
     currentMemoryNotes = [];
     renderMemoryNotes();
     scheduleConfigPush("assistant");
+  };
+
+  const topicsDialog = $("clearTopicsDialog"), confirmTopics = $("confirmClearTopics");
+  let topicsProfile;
+  // Не применяем подтверждение к другому профилю, если он сменился при открытом окне.
+  $("clearTopicMemory").onclick = () => {
+    if (switchingListener || confirmTopics.disabled) return showToast("Дождитесь завершения операции", true);
+    topicsProfile = $("listenerPick").value;
+    $("clearTopicsError").textContent = "";
+    topicsDialog.showModal();
+  };
+  // Удаление тем не требует записи настроек и не меняет обычные заметки.
+  confirmTopics.onclick = async () => {
+    if (!topicsDialog.open || confirmTopics.disabled) return;
+    const profileChanged = "Профиль изменился. Темы не удалены. Проверьте выбор и повторите очистку.";
+    const activeProfile = state?.config?.assistant?.listener || $("listenerPick").value;
+    if (switchingListener || activeProfile !== topicsProfile || $("listenerPick").value !== topicsProfile) {
+      topicsDialog.close();
+      return showToast(profileChanged, true);
+    }
+    const cancel = topicsDialog.querySelector("[data-close]");
+    cancel.textContent = "Закрыть";
+    cancel.focus({preventScroll: true});
+    confirmTopics.disabled = true;
+    $("clearTopicsError").textContent = "";
+    try {
+      const result = await api("/api/assistant/topics/clear", "POST", {current: topicsProfile});
+      if (result.ok !== true) throw new Error();
+      topicsDialog.close();
+      showToast("Память по темам очищена. Заметки сохранены.");
+      refreshStatus().catch(() => showToast("Не удалось обновить число тем", true));
+    } catch (error) {
+      // После смены профиля на другом клиенте нужно новое подтверждение, а не повтор запроса.
+      if (error.status === 409) {
+        topicsDialog.close();
+        showToast(profileChanged, true);
+        await refreshStatus().catch(() => showToast("Не удалось обновить профиль. Перезагрузите страницу.", true));
+        return;
+      }
+      const message = "Станция не подтвердила удаление тем. Повторите попытку.";
+      if (topicsDialog.open) $("clearTopicsError").textContent = message;
+      else showToast(message, true);
+    } finally {
+      confirmTopics.disabled = false;
+      cancel.textContent = "Отмена";
+    }
   };
 
   function saveSettings(...sections) {

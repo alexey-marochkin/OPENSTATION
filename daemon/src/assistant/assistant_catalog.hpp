@@ -31,9 +31,24 @@ bool contains_ci(const std::string& hay, const std::string& needle);
 struct ToolCatalogOptions {
     bool include_tv_hdmi_cec = true;
     bool include_new_year_mood = true;
+    bool include_home_assistant = true;
+    bool include_yandex_iot = true;
 };
 
+// Проверяет по локальным настройкам (без сети), заданы ли корректные URL и токен Home Assistant.
+inline bool ha_is_configured(const HomeAssistantConfig& cfg) {
+    if (cfg.url.empty() || cfg.token.empty()) return false;
+    return cfg.url.rfind("http://", 0) == 0 || cfg.url.rfind("https://", 0) == 0;
+}
+
+// Проверяет по локальным настройкам (без сети), включён ли Яндекс Умный дом и задан ли OAuth-токен.
+inline bool yandex_iot_is_configured(const YandexIotConfig& cfg) {
+    return cfg.enabled && !cfg.token.empty();
+}
+
 // Контекст для голосовой сессии и безопасная сводка для системных инструментов.
+std::string home_assistant_summary(const HomeAssistantConfig& cfg);
+json::Value home_assistant_diagnostics(const HomeAssistantConfig& cfg);
 std::string yandex_iot_summary(const YandexIotConfig& cfg);
 json::Value yandex_iot_diagnostics(const YandexIotConfig& cfg);
 

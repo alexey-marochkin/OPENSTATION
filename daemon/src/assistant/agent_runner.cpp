@@ -505,7 +505,7 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             "low",
             false,
             false,
-            {"calendar_list_events", "get_weather", "ha_get_states", "zigbee_list_devices",
+            {"calendar_list_events", "get_weather", "ha_get_states", "yandex_iot_devices", "zigbee_list_devices",
              "manage_timer", "set_alarm", "web_search", "smart_home_scene", "get_device_status", "manage_memory"},
             "Ты — личный утренний и дневной планировщик OpenStation Max.\n"
             "ПРАВИЛА:\n"
@@ -597,6 +597,112 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
         }
     };
     return kProfiles;
+}
+
+// Собирает фактический набор разрешённых инструментов агента с учётом флагов видимости каталога.
+std::set<std::string> build_effective_allowed_tools(const AgentProfile& profile, const ToolCatalogOptions& opts) {
+    std::set<std::string> allowed(profile.allowed_tools.begin(), profile.allowed_tools.end());
+    if (!opts.include_home_assistant) {
+        allowed.erase("ha_get_states");
+        allowed.erase("ha_call_service");
+        allowed.erase("ha_get_history");
+        allowed.erase("ha_get_statistics");
+    }
+    if (!opts.include_yandex_iot) {
+        allowed.erase("yandex_iot_devices");
+        allowed.erase("yandex_iot_control");
+    }
+    if (!opts.include_tv_hdmi_cec) allowed.erase("tv_hdmi_cec");
+    if (!opts.include_new_year_mood) allowed.erase("new_year_mood");
+    return allowed;
+}
+
+// Формирует системный промпт специализированного агента с учётом реально подключённых сервисов умного дома.
+std::string build_agent_system_prompt(const AgentProfile& profile, const ToolCatalogOptions& opts) {
+    const bool ha = opts.include_home_assistant;
+    const bool yiot = opts.include_yandex_iot;
+    if (profile.id == "home") {
+        std::string systems;
+        auto add_sys = [&](const char* item) {
+            if (!systems.empty()) systems += ", ";
+            systems += item;
+        };
+        if (ha) add_sys("Home Assistant");
+        add_sys("встроенный Zigbee");
+        if (yiot) add_sys("Яндекс Умный дом");
+        add_sys("Tuya / Smart Life Wi-Fi");
+        add_sys("домашний интерком между колонками");
+        add_sys("питание ПК");
+        add_sys("MQTT и локальные сценарии");
+
+        std::string checks;
+        auto add_chk = [&](const char* item) {
+            if (!checks.empty()) checks += " / ";
+            checks += item;
+        };
+        if (ha) add_chk("ha_get_states");
+        add_chk("zigbee_list_devices");
+        if (yiot) add_chk("yandex_iot_devices");
+        add_chk("pc_power_status");
+
+        std::string sp = "Ты — автономный агент умного дома OpenStation Max (" + systems + "). "
+                         "Сначала параллельно проверяй реальные состояния устройств и датчиков (" + checks + "). ";
+        if (ha) {
+            sp += "Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») "
+                  "вызывай ha_get_history или ha_get_statistics (используй change/totalChange для расхода за период, "
+                  "а start_time/end_time передавай с локальным смещением часового пояса станции, НЕ Z). ";
+        }
+        if (ha && yiot) {
+            sp += "Home Assistant и Яндекс Умный дом равноправны — не отдавай предпочтение одному сервису вслепую. "
+                  "При промахе или ошибке учитывай read-only поле otherServices и справочные данные knownRoutes, "
+                  "сообщай об ошибках сервисов раздельно, не дублируй и не угадывай команды; "
+                  "при неоднозначности или равном совпадении в обоих сервисах уточни у пользователя и не выполняй два действия. ";
+        }
+        sp += "Для переименования/комнаты Zigbee используй zigbee_rename_device(device, name, room). "
+              "Для отложенных команд умного дома или ПК («выключи свет через 15 минут», «выключи комп в 23:30») "
+              "используй manage_timer(action='set', minutes/at_time, plugin_action='...'). "
+              "После выполнения проверь результат и предупреди об аномалиях (открытое окно, оффлайн-датчик, высокая температура). "
+              "Ответь кратко по-русски (1-3 предложения).";
+        return sp;
+    }
+    if (profile.id == "diagnostics") {
+        std::string sp =
+            "Ты — безопасный READ-ONLY диагност OpenStation Max (работает без опасного Режима Агента).\n"
+            "ПРАВИЛА:\n"
+            "1. Параллельно собери факты по вопросу пользователя: состояние станции (get_device_status, system_info), "
+            "оффлайн-устройства Zigbee (zigbee_list_devices)";
+        if (ha) {
+            sp += ", ошибки или историю/статистику Home Assistant (ha_get_states, ha_get_history, ha_get_statistics)";
+        }
+        sp += ", статус ПК (pc_power_status), спецвозможности (a11y_status).\n";
+        if (yiot) {
+            sp += ha ? "Для проверки Яндекс Умного дома вызови yandex_iot_devices: доступность Home Assistant и Zigbee от него не зависит.\n"
+                     : "Для проверки Яндекс Умного дома вызови yandex_iot_devices: доступность Zigbee от него не зависит.\n";
+        }
+        sp += "2. Ничего НЕ изменяй — только анализируй, находи корень проблемы или аномалию и давай чёткий совет, что сделать дальше.\n"
+              "3. Ответь ясно и коротко по-русски (2-4 предложения для голосовой озвучки).";
+        return sp;
+    }
+    if (profile.id == "planner") {
+        std::string sensors;
+        auto add_s = [&](const char* item) {
+            if (!sensors.empty()) sensors += " / ";
+            sensors += item;
+        };
+        if (ha) add_s("ha_get_states");
+        if (yiot) add_s("yandex_iot_devices");
+        add_s("zigbee_list_devices");
+        std::string sp =
+            "Ты — личный утренний и дневной планировщик OpenStation Max.\n"
+            "ПРАВИЛА:\n"
+            "1. За ОДИН ПЕРВЫЙ ШАГ параллельно опроси нужные источники: погоду (get_weather), календарь на сегодня/завтра (calendar_list_events), "
+            "активные таймеры/будильники (manage_timer(action='list')), при уместности — датчики дома (" + sensors + ").\n"
+            "2. Если какой-то инструмент недоступен — НЕ ломайся и не зацикливайся, просто пропусти его и сделай сводку из доступных данных.\n"
+            "3. Подай тёплый, бодрый, структурированный брифинг для голосовой озвучки (3-5 коротких предложений: погода + как одеться, главное из расписания, важные уведомления дома/таймеров).\n"
+            "4. Не выдумывай события или цифры — только реальные данные из ответов инструментов.";
+        return sp;
+    }
+    return profile.system_prompt;
 }
 
 std::string compact_tool_result_for_model(json::Value res, std::string& out_img_mime, std::string& out_img_b64, bool& out_needs_user) {
@@ -1482,7 +1588,7 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
         }
     }
     const Value agent_decls = filter_agent_tool_decls_gemini(all_decls, profile.allowed_tools);
-    const std::string effective_sys_prompt = profile.system_prompt + build_agent_date_context();
+    const std::string effective_sys_prompt = build_agent_system_prompt(profile, exec_cfg.tool_options) + build_agent_date_context();
 
     Value contents = Value::make_arr();
     {
@@ -1686,7 +1792,7 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
         return false;
     };
 
-    std::set<std::string> allowed(profile.allowed_tools.begin(), profile.allowed_tools.end());
+    std::set<std::string> allowed = build_effective_allowed_tools(profile, exec_cfg.tool_options);
     std::set<std::string> seen_read_signatures;
     std::string last_text_answer;
 
@@ -2023,7 +2129,7 @@ AgentRunResult AgentOrchestrator::run_openai_compat(const AgentProfile& profile,
     {
         Value sys = Value::make_obj();
         sys["role"] = Value::make_str("system");
-        sys["content"] = Value::make_str(profile.system_prompt + build_agent_date_context());
+        sys["content"] = Value::make_str(build_agent_system_prompt(profile, exec_cfg.tool_options) + build_agent_date_context());
         messages.push(std::move(sys));
         Value usr = Value::make_obj();
         usr["role"] = Value::make_str("user");
@@ -2031,7 +2137,7 @@ AgentRunResult AgentOrchestrator::run_openai_compat(const AgentProfile& profile,
         messages.push(std::move(usr));
     }
 
-    std::set<std::string> allowed(profile.allowed_tools.begin(), profile.allowed_tools.end());
+    std::set<std::string> allowed = build_effective_allowed_tools(profile, exec_cfg.tool_options);
     std::set<std::string> seen_read_signatures;
     std::string last_text_answer;
     for (int step = 1; step <= profile.max_steps; ++step) {
