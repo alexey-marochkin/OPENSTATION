@@ -68,6 +68,17 @@ class MaxForkTest(unittest.TestCase):
         self.assertIn("ChatGPT Realtime", third["changelog"])
         self.assertEqual([k for k in second["files"] if second["files"][k] != third["files"][k]], ["daemon"])
 
+    # Модель и изменённый плеер не должны появиться в OTA вместе со службой.
+    def test_fourth_release(self):
+        self.tag = "v2.0.46-fork.4"
+        self.binary.write_bytes(self.binary.read_bytes().replace(b"-fork.1", b"-fork.4"))
+        fourth = self.generate()
+        self.assertEqual(set(fourth["files"]), {"daemon", "launcher", "ime"})
+        for key in package.APKS:
+            self.assertEqual(fourth["files"][key], self.base["files"][key])
+        for text in (self.tag, "только по имени", "отдельная модель WeSpeaker CAM++", "18+", "блокируется"):
+            self.assertIn(text, fourth["changelog"])
+
     # Подмена APK вместе с соответствующим хешем в базе не должна пройти.
     def test_changed_apk(self):
         (self.root / "OpenStationIME.apk").write_bytes(b"bad")
