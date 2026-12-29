@@ -4039,7 +4039,7 @@ class MainActivity : Activity() {
                         val newVoiceGender = pVoiceOptions.firstOrNull { it.id == pVoice }?.gender ?: pVoiceGender
                         val newEchoGuard = astCfg?.optBoolean("echoGuard", true) ?: true
                         val newBargeIn = astCfg?.optString("voiceBargeInMode", "")
-                            ?.takeIf { it in listOf("commands", "full", "off") }
+                            ?.takeIf { it in listOf("smart", "commands", "full", "off") }
                             ?: if (astCfg?.optBoolean("voiceBargeIn", true) == false) "off" else "commands"
                         val inpCfg = cfg?.optJSONObject("input")
                         LiveOrbState.updateAssistantProvider(pProvider)
@@ -6657,8 +6657,8 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         lateinit var pillBarge: TextView
-        val bargeModes = listOf("commands", "off", "full")
-        val bargeLabels = arrayOf("По имени и командам", "Выключено", "На любую речь (бэта)")
+        val bargeModes = listOf("smart", "commands", "off", "full")
+        val bargeLabels = arrayOf("Умное (Silero VAD)", "По имени и командам", "Выключено", "На любую речь (бэта)")
         fun bargeLabel() = bargeLabels[bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)]
         pillBarge = makeModalChoicePill(bargeLabel(), false) {
             showTrackedDialog(

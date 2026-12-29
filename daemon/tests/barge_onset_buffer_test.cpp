@@ -83,4 +83,27 @@ int main() {
         onset.observe(voiced.data(), frame, gate.frame_candidate, gate.frame_echo_rejected, gate.speech_frames);
         assert(result == BargeInGate::Result::Drop && onset.size() == 0 && !gate.frame_candidate);
     }
+
+    // trim_to_recent_frames сохраняет только последние keep_frames кадров и не выставляет trimmed_.
+    {
+        BargeOnsetWindow smart_win(frame * 20U);
+        for (int n = 1; n <= 5; ++n) {
+            std::vector<int16_t> f(frame, static_cast<int16_t>(n));
+            smart_win.observe(f.data(), frame, true, false, 1);
+        }
+        assert(smart_win.size() == 5 * frame && !smart_win.trimmed());
+        smart_win.trim_to_recent_frames(2);
+        assert(smart_win.size() == 2 * frame && !smart_win.trimmed());
+        auto kept = smart_win.take();
+        assert(kept.size() == 2 * frame);
+        assert(std::all_of(kept.begin(), kept.begin() + frame, [](int16_t v) { return v == 4; }));
+        assert(std::all_of(kept.begin() + frame, kept.end(), [](int16_t v) { return v == 5; }));
+
+        // Если кадров меньше лимита, окно не меняется; при keep_frames == 0 очищается без trimmed_.
+        smart_win.observe(voiced.data(), frame, true, false, 1);
+        smart_win.trim_to_recent_frames(2);
+        assert(smart_win.size() == frame && !smart_win.trimmed());
+        smart_win.trim_to_recent_frames(0);
+        assert(smart_win.size() == 0 && !smart_win.trimmed());
+    }
 }

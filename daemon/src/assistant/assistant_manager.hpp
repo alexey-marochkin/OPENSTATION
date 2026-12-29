@@ -10,6 +10,7 @@
 #include "assistant/conversation_context.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include "assistant/barge_onset_buffer.hpp"
+#include "assistant/silero_barge_vad.hpp"
 #include "assistant/speaker_classifier.hpp"
 #include "config.hpp"
 #include "hw/framebuffer_hw.hpp"
@@ -244,6 +245,8 @@ private:
                           std::unique_ptr<TlsWsClient>& ws_out);
     // Pending onset audio in "full" mode is protected across barge-in handoff.
     void invalidate_full_barge();
+    // Загружает локальную модель Silero VAD вне аудио-потока и cfg_mu_ при активном smart-режиме.
+    void prepare_smart_barge_vad(const AssistantConfig& cfg);
 
     void set_state(AssistantState st);
     uint64_t append_history(const std::string& role, const std::string& text, bool remember = true);
@@ -351,7 +354,13 @@ private:
     StockSpotterHealth stock_health_;
     std::mutex barge_mu_;
     BargeInGate barge_in_;
-    BargeOnsetWindow barge_onset_{320U * static_cast<size_t>(std::max(11, BargeInGate::kTriggerFrames))};
+    BargeOnsetWindow barge_onset_{320U * 20U};
+    std::mutex smart_vad_load_mu_;
+    bool smart_vad_load_attempted_ = false;
+    SileroBargeVad smart_barge_vad_;
+    std::atomic<bool> smart_vad_ready_{false};
+    std::atomic<uint64_t> smart_barge_triggered_{0};
+    std::atomic<uint64_t> smart_barge_noise_rejected_{0};
     std::atomic<uint64_t> full_capture_epoch_{0};
     struct PendingFullBarge {
         uint64_t sid = 0, epoch = 0;

@@ -247,6 +247,50 @@ private:
     }
 };
 
+// Уровень чувствительности умного перебивания на базе Silero VAD.
+enum class SmartBargeSensitivity { Low, Medium, High };
+
+// Калиброванные параметры энергетического и нейросетевого шлюза умного перебивания.
+struct SmartBargeParams {
+    float raw_min_rms;
+    float raw_noise_mult;
+    float vad_threshold;
+    int min_voiced_windows;
+    int min_speech_frames;
+};
+
+// Разбирает строковую чувствительность ("low" | "medium" | "high") с откатом к Medium.
+inline SmartBargeSensitivity parse_smart_barge_sensitivity(const std::string& value) {
+    if (value == "low") return SmartBargeSensitivity::Low;
+    if (value == "high") return SmartBargeSensitivity::High;
+    return SmartBargeSensitivity::Medium;
+}
+
+// Возвращает пороги энергии и Silero VAD для выбранной чувствительности.
+inline SmartBargeParams smart_barge_params(SmartBargeSensitivity sensitivity) {
+    switch (sensitivity) {
+        case SmartBargeSensitivity::High:
+            return {55.0f, 1.9f, 0.42f, 4, 8};
+        case SmartBargeSensitivity::Low:
+            return {75.0f, 2.3f, 0.68f, 7, 13};
+        case SmartBargeSensitivity::Medium:
+        default:
+            return {60.0f, 2.0f, 0.55f, 5, 10};
+    }
+}
+
+// Проверяет превышение энергетического порога умного перебивания (pre-AGC или post-AGC).
+inline bool smart_barge_energy_above_threshold(float rms, float noise_rms,
+                                               SmartBargeSensitivity sensitivity,
+                                               float raw_rms = -1.0f, float raw_noise = 0.0f) {
+    const auto params = smart_barge_params(sensitivity);
+    const bool have_raw = raw_rms >= 0.0f;
+    const float level = have_raw ? raw_rms : rms;
+    const float thresh = have_raw ? std::max(params.raw_min_rms, raw_noise * params.raw_noise_mult)
+        : std::max(dialogue_activity_threshold(noise_rms) * 1.8f, noise_rms + 320.0f);
+    return level >= thresh;
+}
+
 // Voice-interruption gate; local wake-name/stop commands are handled before it.
 // playback_active is the caller's playback-or-reply guard, including Thinking.
 // - Off / commands always block provider audio while that guard is active.
@@ -264,12 +308,30 @@ struct BargeInGate {
     // Classification of the last feed; read under the same lock as the gate.
     bool frame_candidate = false;
     bool frame_echo_rejected = false;
+    // Счётчик подтверждённых Silero VAD речевых окон в текущем эпизоде.
+    int voiced_windows = 0;
+    // Количество подряд идущих неречевых оценок VAD внутри эпизода.
+    int unvoiced_streak = 0;
+    // Флаг подрезки буфера начала фразы при отсечении невокального шума.
+    bool frame_noise_trim = false;
+    // Однократный импульс на начало шумового эпизода, отсечённого Silero VAD.
+    bool frame_noise_rejected = false;
+    // Признак того, что текущий шумовой эпизод уже учтён в счётчике отсечений.
+    bool noise_episode_active = false;
+    // Последняя вероятность речи, полученная от Silero VAD.
+    float last_vad_prob = 0.0f;
 
     void reset() {
         speech_frames = 0;
         latched = false;
         frame_candidate = false;
         frame_echo_rejected = false;
+        voiced_windows = 0;
+        unvoiced_streak = 0;
+        frame_noise_trim = false;
+        frame_noise_rejected = false;
+        noise_episode_active = false;
+        last_vad_prob = 0.0f;
     }
 
     Result feed(float rms,
@@ -308,6 +370,107 @@ struct BargeInGate {
             }
         } else if (speech_frames > 0) {
             --speech_frames;
+        }
+        return Result::Drop;
+    }
+
+    // Обновляет шлюз умного перебивания по энергии кадра и вероятности речи Silero VAD.
+    // vad_evaluated=true, если на текущем кадре завершено окно 512 сэмплов с вероятностью vad_prob.
+    Result feed_smart(float rms,
+                      float noise_rms,
+                      bool playback_active,
+                      bool vqe_input,
+                      bool echo_guard,
+                      bool smart_barge_in,
+                      SmartBargeSensitivity sensitivity,
+                      bool vad_evaluated,
+                      float vad_prob,
+                      bool echo_explained = false,
+                      float raw_rms = -1.0f,
+                      float raw_noise = 0.0f) {
+        frame_candidate = false;
+        frame_noise_trim = false;
+        frame_noise_rejected = false;
+        frame_echo_rejected = echo_guard && echo_explained;
+        if (!playback_active) {
+            reset();
+            return Result::Pass;
+        }
+        if (!smart_barge_in || (!vqe_input && echo_guard)) {
+            reset();
+            return Result::Drop;
+        }
+        if (latched) {
+            return Result::Pass;
+        }
+        const auto params = smart_barge_params(sensitivity);
+        const bool above_thresh = smart_barge_energy_above_threshold(
+            rms, noise_rms, sensitivity, raw_rms, raw_noise);
+        if (frame_echo_rejected) {
+            speech_frames = 0;
+            voiced_windows = 0;
+            unvoiced_streak = 0;
+            noise_episode_active = false;
+            return Result::Drop;
+        }
+        if (above_thresh) {
+            if (vad_evaluated) {
+                last_vad_prob = vad_prob;
+                if (vad_prob >= params.vad_threshold) {
+                    ++voiced_windows;
+                    unvoiced_streak = 0;
+                    noise_episode_active = false;
+                    frame_candidate = true;
+                    speech_frames = std::min(speech_frames + 1, params.min_speech_frames + 6);
+                } else {
+                    ++unvoiced_streak;
+                    if (voiced_windows == 0) {
+                        speech_frames = 1;
+                        frame_candidate = true;
+                        frame_noise_trim = true;
+                        if (!noise_episode_active) {
+                            noise_episode_active = true;
+                            frame_noise_rejected = true;
+                        }
+                    } else if (unvoiced_streak >= 2) {
+                        --voiced_windows;
+                        if (voiced_windows == 0) {
+                            speech_frames = 0;
+                            frame_candidate = false;
+                        } else {
+                            frame_candidate = true;
+                        }
+                    } else {
+                        frame_candidate = true;
+                        ++speech_frames;
+                    }
+                }
+            } else {
+                frame_candidate = true;
+                if (speech_frames < voiced_windows * 2 + 2) {
+                    ++speech_frames;
+                }
+            }
+            if (voiced_windows >= params.min_voiced_windows &&
+                speech_frames >= params.min_speech_frames &&
+                unvoiced_streak == 0) {
+                latched = true;
+                noise_episode_active = false;
+                return Result::TriggerBargeIn;
+            }
+        } else {
+            if (voiced_windows == 0) {
+                speech_frames = 0;
+                unvoiced_streak = 0;
+                noise_episode_active = false;
+            } else {
+                if (speech_frames > 0) --speech_frames;
+                if (speech_frames == 0) {
+                    voiced_windows = 0;
+                    unvoiced_streak = 0;
+                    noise_episode_active = false;
+                }
+            }
         }
         return Result::Drop;
     }

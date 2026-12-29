@@ -387,6 +387,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     cb_ = std::move(cb);
     running_.store(true);
     set_state(AssistantState::Idle);
+    prepare_smart_barge_vad(cfg);
 
     if (cb_.switch_room_lights) {
         std::thread([]{
@@ -580,6 +581,7 @@ void AssistantManager::invalidate_full_barge() {
         std::lock_guard<std::mutex> lk(barge_mu_);
         barge_onset_.reset();
         barge_in_.reset();
+        smart_barge_vad_.reset_state();
     }
     {
         std::lock_guard<std::mutex> lk(tx_mu_);
@@ -590,6 +592,30 @@ void AssistantManager::invalidate_full_barge() {
         full_protected_epoch_.store(0);
     }
     last_full_barge_ms_.store(0, std::memory_order_relaxed);
+}
+
+// Лениво загружает Silero VAD вне cfg_mu_ и barge_mu_, затем передаёт готовый экземпляр под barge_mu_.
+void AssistantManager::prepare_smart_barge_vad(const AssistantConfig& cfg) {
+    if (!cfg.smart_voice_barge_in()) return;
+    std::lock_guard<std::mutex> load_lk(smart_vad_load_mu_);
+    if (smart_vad_ready_.load(std::memory_order_acquire) || smart_vad_load_attempted_) return;
+    smart_vad_load_attempted_ = true;
+    SileroBargeVad candidate;
+    const bool ok = candidate.ensure_loaded();
+    if (ok) {
+        SileroBargeVad old_vad;
+        {
+            std::lock_guard<std::mutex> blk(barge_mu_);
+            old_vad = std::move(smart_barge_vad_);
+            smart_barge_vad_ = std::move(candidate);
+            smart_vad_ready_.store(true, std::memory_order_release);
+        }
+        LOGI("Assistant", "Smart barge-in Silero VAD ready");
+    } else {
+        smart_vad_ready_.store(false, std::memory_order_release);
+        LOGW("Assistant", "Smart barge-in Silero VAD unavailable (%s); degrading to commands mode",
+             candidate.last_error().c_str());
+    }
 }
 
 void AssistantManager::set_gemini_key_pool(std::shared_ptr<GeminiKeyPool> pool) {
@@ -685,7 +711,9 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
             cfg.quick_commands != cfg_.quick_commands || cfg.enabled != cfg_.enabled ||
             cfg.mode != cfg_.mode) quick_epoch_.fetch_add(1);
         if (cfg.mode != cfg_.mode || cfg.enabled != cfg_.enabled ||
-            cfg.voice_barge_in_mode != cfg_.voice_barge_in_mode || cfg.echo_guard != cfg_.echo_guard)
+            cfg.voice_barge_in_mode != cfg_.voice_barge_in_mode ||
+            cfg.voice_barge_in_sensitivity != cfg_.voice_barge_in_sensitivity ||
+            cfg.echo_guard != cfg_.echo_guard)
             invalidate_full_barge();
         if (stop_cur || reload_wake || cfg.voice_barge_in_mode != cfg_.voice_barge_in_mode ||
             cfg.echo_guard != cfg_.echo_guard || cfg.wake_word_enabled != cfg_.wake_word_enabled)
@@ -714,6 +742,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
     // Always apply asynchronously via update_settings() rather than blocking worker_.join()
     // inside restart(), preventing AB-BA deadlock when update_config() runs on session_thread_.
     wake_word_.update_settings(ww);
+    prepare_smart_barge_vad(cfg);
     if (cfg.enabled && is_voice_mode(cfg.mode)) start_voice_stop_worker();
     if (stop_cur) {
         stop_session("mode_changed");
@@ -756,6 +785,7 @@ void AssistantManager::set_mic_muted(bool muted) {
         {
             std::lock_guard<std::mutex> blk(barge_mu_);
             barge_in_.reset();
+            smart_barge_vad_.reset_state();
         }
         {
             std::lock_guard<std::mutex> lk(pre_mu_);
@@ -1058,8 +1088,39 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     }
     // У Live нет ручной отмены реплики. Сохраняем непрерывный PCM после VQE, но не
     // обходим настройки перебивания и защиту от эха. Локальные команды уже обработаны выше.
+    const bool smart_active = c.smart_voice_barge_in() && smart_vad_ready_.load(std::memory_order_acquire);
+    const bool speech_barge_enabled = c.full_voice_barge_in() || smart_active;
+    const SmartBargeSensitivity smart_sensitivity = parse_smart_barge_sensitivity(c.voice_barge_in_sensitivity);
     if (openai_live::selected(c)) {
-        const bool pass = openai_live::allow_input(c, reply_guard_active, vqe_input, echo_explained);
+        bool smart_latched = false;
+        if (smart_active) {
+            std::lock_guard<std::mutex> blk(barge_mu_);
+            const bool echo_flag = echo_explained && vqe_input;
+            const bool frame_echo_rejected = c.echo_guard && echo_flag;
+            SileroBargeVad::StepResult vad_step{};
+            const bool energy_above = smart_barge_energy_above_threshold(
+                rms, noise_rms, smart_sensitivity, raw_rms, raw_noise);
+            if (reply_guard_active && (vqe_input || !c.echo_guard) && !barge_in_.latched &&
+                !frame_echo_rejected && (energy_above || barge_in_.voiced_windows > 0) &&
+                smart_barge_vad_.is_loaded()) {
+                vad_step = smart_barge_vad_.feed_pcm_16k(samples, count);
+            }
+            const auto res = barge_in_.feed_smart(
+                rms, noise_rms, reply_guard_active, vqe_input, c.echo_guard,
+                true, smart_sensitivity, vad_step.evaluated, vad_step.prob,
+                echo_flag, raw_rms, raw_noise);
+            if (barge_in_.frame_noise_rejected) {
+                smart_barge_noise_rejected_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (res == BargeInGate::Result::TriggerBargeIn) {
+                smart_barge_triggered_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (barge_in_.speech_frames == 0 && !barge_in_.latched) {
+                smart_barge_vad_.reset_state();
+            }
+            smart_latched = barge_in_.latched;
+        }
+        const bool pass = openai_live::allow_input(c, reply_guard_active, vqe_input, echo_explained, smart_latched);
         std::lock_guard<std::mutex> lk(tx_mu_);
         if (capture_sid != session_seq_.load() || capture_epoch != full_capture_epoch_.load() ||
             session_abort_ || mic_muted_ || text_queue_closed_ || text_only_session_ || remote_turn_) return;
@@ -1085,34 +1146,77 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         if (state_.load() == st && session_seq_.load() == capture_sid &&
             full_capture_epoch_.load() == capture_epoch) {
             const bool eligible = drained && vqe_input && c.follow_up_sec > 0 &&
-                !c.full_voice_barge_in() && !session_abort_ && !mic_muted_ && !remote_turn_;
+                !speech_barge_enabled && !session_abort_ && !mic_muted_ && !remote_turn_;
             followup_onset_.observe(samples, count, raw_rms, raw_noise, now_ms,
                                     eligible, echo_explained);
         }
     }
     bool trigger_barge_now = false;
+    bool triggered_smart = false;
+    float triggered_vad_prob = 0.0f;
     std::vector<int16_t> onset;
     {
         std::lock_guard<std::mutex> blk(barge_mu_);
         const int64_t last_barge = last_full_barge_ms_.load(std::memory_order_relaxed);
         const bool barge_cooldown = (last_barge > 0 && now_ms >= last_barge && (now_ms - last_barge) < 450);
-        const bool allow_full_barge = c.full_voice_barge_in() && !barge_cooldown;
-        const bool eligible = allow_full_barge && reply_guard_active &&
+        const bool allow_barge = speech_barge_enabled && !barge_cooldown;
+        const bool eligible = allow_barge && reply_guard_active &&
             capture_sid == session_seq_.load() && capture_epoch == full_capture_epoch_.load() &&
             !session_abort_.load() && !mic_muted_.load() && !remote_turn_.load();
-        if (eligible && barge_onset_.begin_frame(capture_sid, capture_epoch, now_ms, count))
+        if (eligible && barge_onset_.begin_frame(capture_sid, capture_epoch, now_ms, count)) {
             barge_in_.reset();
-        const auto res = barge_in_.feed(rms, noise_rms, reply_guard_active, vqe_input, c.echo_guard,
-                                       allow_full_barge, echo_explained && vqe_input, raw_rms, raw_noise);
-        if (eligible && res != BargeInGate::Result::Pass)
+            smart_barge_vad_.reset_state();
+        }
+        const bool echo_flag = echo_explained && vqe_input;
+        BargeInGate::Result res = BargeInGate::Result::Drop;
+        if (smart_active) {
+            SileroBargeVad::StepResult vad_step{};
+            const bool frame_echo_rejected = c.echo_guard && echo_flag;
+            const bool energy_above = smart_barge_energy_above_threshold(
+                rms, noise_rms, smart_sensitivity, raw_rms, raw_noise);
+            if (reply_guard_active && allow_barge && (vqe_input || !c.echo_guard) &&
+                !barge_in_.latched && !frame_echo_rejected &&
+                (energy_above || barge_in_.voiced_windows > 0) &&
+                smart_barge_vad_.is_loaded()) {
+                vad_step = smart_barge_vad_.feed_pcm_16k(samples, count);
+            }
+            res = barge_in_.feed_smart(
+                rms, noise_rms, reply_guard_active, vqe_input, c.echo_guard,
+                allow_barge, smart_sensitivity, vad_step.evaluated, vad_step.prob,
+                echo_flag, raw_rms, raw_noise);
+            if (barge_in_.frame_noise_rejected) {
+                smart_barge_noise_rejected_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (barge_in_.speech_frames == 0) {
+                smart_barge_vad_.reset_state();
+            }
+        } else {
+            res = barge_in_.feed(rms, noise_rms, reply_guard_active, vqe_input, c.echo_guard,
+                                 allow_barge, echo_flag, raw_rms, raw_noise);
+        }
+        if (eligible && res != BargeInGate::Result::Pass) {
             barge_onset_.observe(samples, count, barge_in_.frame_candidate,
                                  barge_in_.frame_echo_rejected, barge_in_.speech_frames);
-        else barge_onset_.clear_window();
+            if (smart_active && barge_in_.frame_noise_trim) {
+                barge_onset_.trim_to_recent_frames(2);
+            }
+        } else {
+            barge_onset_.clear_window();
+        }
         if (res == BargeInGate::Result::Drop) return;
         trigger_barge_now = res == BargeInGate::Result::TriggerBargeIn;
         if (trigger_barge_now) {
             onset = barge_onset_.take();
-            if (!eligible || onset.empty()) { barge_in_.reset(); return; }
+            if (!eligible || onset.empty()) {
+                barge_in_.reset();
+                smart_barge_vad_.reset_state();
+                return;
+            }
+            if (smart_active) {
+                triggered_smart = true;
+                triggered_vad_prob = barge_in_.last_vad_prob;
+                smart_barge_triggered_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1141,8 +1245,9 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
                 capture_epoch != full_capture_epoch_.load() || session_abort_.load()) return;
             pending_full_.sequence = barge_in_seq_.fetch_add(1, std::memory_order_release) + 1;
             pending_full_.published = true;
-            LOGI("Assistant", "Full interruption staged: %zu ms (rms=%.0f raw=%.0f noise=%.0f echo=%.0f)",
-                 pending_full_.pcm.size() / 16, rms, raw_rms, noise_rms, echo_pred);
+            LOGI("Assistant", "%s interruption staged: %zu ms (rms=%.0f raw=%.0f noise=%.0f echo=%.0f vad=%.2f)",
+                 triggered_smart ? "Smart" : "Full",
+                 pending_full_.pcm.size() / 16, rms, raw_rms, noise_rms, echo_pred, triggered_vad_prob);
         }
         tx_cv_.notify_one();
         return; // the triggering frame is already in onset, exactly once
@@ -1754,6 +1859,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     {
         std::lock_guard<std::mutex> blk(barge_mu_);
         barge_in_.reset();
+        smart_barge_vad_.reset_state();
     }
     // Speech heard before this session (wake phrase, talking while a prompt was typed) is
     // not an uncommitted turn of the new one.
@@ -3991,6 +4097,13 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                     initial_wake_command_.store(false);
                     wake_input_phase_.store(false);
                     cur_hold_id_.store(++hold_seq_);
+                    {
+                        // Новый ответ начинает воспроизводиться: перевзводим защёлку перебивания
+                        // и состояние Silero VAD, чтобы прежний latch не пережил акустический хвост.
+                        std::lock_guard<std::mutex> blk(barge_mu_);
+                        barge_in_.reset();
+                        smart_barge_vad_.reset_state();
+                    }
                 }
                 set_state(speaking ? AssistantState::Speaking : AssistantState::Listening);
             };
@@ -4590,6 +4703,7 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                                 // latch from the previous reply must not survive the tail).
                                 std::lock_guard<std::mutex> blk(barge_mu_);
                                 barge_in_.reset();
+                                smart_barge_vad_.reset_state();
                             }
                         }
                         model_audio_ms = steady_now_ms();
@@ -5908,6 +6022,7 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                     {
                         std::lock_guard<std::mutex> blk(barge_mu_);
                         barge_in_.reset();
+                        smart_barge_vad_.reset_state();
                     }
                     {
                         std::lock_guard<std::mutex> plk(pre_mu_);
@@ -5919,7 +6034,9 @@ void AssistantManager::run_turn(uint64_t sid, int64_t activation_ms, TriggerSour
                         if (!pending_full_.active && !name_interrupt_pending_.load() && full_protected_epoch_.load() == 0) {
                             tx_pcm_.clear();
                             const auto at = steady_now_ms();
-                            if ((!openai || turn_closed_ms == 0) && !cfg_snap.full_voice_barge_in() &&
+                            const bool speech_barge_enabled = cfg_snap.full_voice_barge_in() ||
+                                (cfg_snap.smart_voice_barge_in() && smart_vad_ready_.load(std::memory_order_acquire));
+                            if ((!openai || turn_closed_ms == 0) && !speech_barge_enabled &&
                                 cfg_snap.follow_up_sec > 0 && !mic_muted_ && !session_abort_ &&
                                 !remote_turn_ && session_seq_.load() == sid &&
                                 followup_onset_.take(tx_pcm_, at, openai ? 160 : 60)) {
@@ -6417,6 +6534,14 @@ json::Value AssistantManager::get_status_json() {
     obj["pcConfigured"] = Value::make_bool(local_voice::valid_pc(c.pc_address) && !c.pc_model.empty());
     obj["agentMode"] = Value::make_bool(c.agent_mode);
     obj["agentOrchestrator"] = Value::make_bool(c.agent_orchestrator);
+    {
+        Value smart_barge = Value::make_obj();
+        smart_barge["vadReady"] = Value::make_bool(smart_vad_ready_.load(std::memory_order_acquire));
+        smart_barge["sensitivity"] = Value::make_str(c.voice_barge_in_sensitivity);
+        smart_barge["triggered"] = Value::make_int(static_cast<int64_t>(smart_barge_triggered_.load(std::memory_order_relaxed)));
+        smart_barge["noiseRejected"] = Value::make_int(static_cast<int64_t>(smart_barge_noise_rejected_.load(std::memory_order_relaxed)));
+        obj["smartBargeIn"] = std::move(smart_barge);
+    }
     obj["agentModel"] = Value::make_str(c.agent_model);
     obj["geminiLiveFallbackActive"] = Value::make_bool(gemini_live4_fallback_.load());
     {

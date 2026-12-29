@@ -209,11 +209,18 @@ struct AssistantConfig {
     bool agent_mode = true;
     bool echo_guard = true;
     // Commands is the safe default; full additionally enables speech-level interruption.
-    std::string voice_barge_in_mode = "commands"; // full | commands | off
+    std::string voice_barge_in_mode = "commands"; // smart | full | commands | off
+    // Уровень чувствительности умного перебивания на базе Silero VAD.
+    std::string voice_barge_in_sensitivity = "medium"; // low | medium | high
     bool voice_commands_enabled() const {
-        return voice_barge_in_mode == "full" || voice_barge_in_mode == "commands";
+        return voice_barge_in_mode == "smart" || voice_barge_in_mode == "full" ||
+               voice_barge_in_mode == "commands";
     }
     bool full_voice_barge_in() const { return voice_barge_in_mode == "full"; }
+    // Проверяет, включён ли режим умного перебивания с Silero VAD.
+    bool smart_voice_barge_in() const { return voice_barge_in_mode == "smart"; }
+    // Проверяет, разрешено ли перебивание произвольной речью (smart или full).
+    bool speech_voice_barge_in() const { return voice_barge_in_mode == "smart" || voice_barge_in_mode == "full"; }
     bool quiet_whisper_reply = false;
     bool speaker_recognition = true;
     int pre_roll_ms = 750;

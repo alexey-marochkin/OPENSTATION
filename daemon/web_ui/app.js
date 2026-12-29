@@ -1533,6 +1533,7 @@
       if ($("astMaxSess")) ast.maxSessionSec = parseInt($("astMaxSess").value, 10) || 120;
       if ($("astEchoGuard")) ast.echoGuard = $("astEchoGuard").checked;
       if ($("astVoiceBargeIn")) ast.voiceBargeInMode = $("astVoiceBargeIn").value;
+      if ($("astVoiceBargeInSens")) ast.voiceBargeInSensitivity = $("astVoiceBargeInSens").value;
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
       if ($("astSpeakerRecognition")) ast.speakerRecognition = $("astSpeakerRecognition").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
@@ -2430,7 +2431,7 @@
     const live = isOpenAi && $("astModel").value.trim() === "gpt-live-1.2";
     const hint = $("astModelHint");
     const text = live
-      ? "Экспериментальный режим: только микрофон станции, без истории и инструментов. Чтобы говорить во время ответа, выберите «Голосовое перебивание агента» → «Полное». Нужен микрофон с VQE. Проверка связи тоже открывает платную сессию."
+      ? "Экспериментальный режим: только микрофон станции, без истории и инструментов. Чтобы говорить во время ответа, выберите «Голосовое перебивание агента» → «Умное» или «Полное». Нужен микрофон с VQE. Проверка связи тоже открывает платную сессию."
       : isOpenAi ? "Выберите поддерживаемую модель из списка или введите её название вручную."
                  : "В списке только модели с бесплатным тарифом. Поиск работает через RSS без Google Search.";
     if (hint && hint.textContent !== text) hint.textContent = text;
@@ -2926,6 +2927,7 @@
     }
 
     applyAliceBanner(ast.state || "idle", ast, cfg.assistant);
+    syncVoiceBargeIn(cfg.assistant, ast.smartBargeIn);
     if (!holidaySaving) renderHoliday(d.newYear, d.newYearMode ?? hw.newYearMode);
     const companion = $("tvCompanion");
     const companionMode = cfg.ledScreen?.tvCompanion || "always";
@@ -3229,12 +3231,6 @@
         if ($("astGeminiAffective")) $("astGeminiAffective").checked = cfgAst.geminiAffectiveDialog === true;
         if ($("astGeminiProactive")) $("astGeminiProactive").checked = cfgAst.geminiProactiveAudio !== false;
         if ($("astEchoGuard")) $("astEchoGuard").checked = cfgAst.echoGuard !== false;
-        if ($("astVoiceBargeIn")) {
-          const mode = cfgAst.voiceBargeInMode;
-          $("astVoiceBargeIn").value = ["full", "commands", "off"].includes(mode)
-            ? mode : (cfgAst.voiceBargeIn === false ? "off" : "commands");
-          updateVoiceBargeInHint();
-        }
         if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfgAst.quietWhisperReply === true;
         if ($("astSpeakerRecognition")) $("astSpeakerRecognition").checked = cfgAst.speakerRecognition !== false;
         if ($("astAgentMode")) $("astAgentMode").checked = cfgAst.agentMode !== false;
@@ -4015,23 +4011,63 @@
     });
   }
 
-  function updateVoiceBargeInHint() {
+  // Статус детектора приходит и без конфигурации, в том числе во время редактирования.
+  function syncVoiceBargeIn(cfgAst, smartDiag) {
+    if (cfgAst && canSyncAssistantChoice()) {
+      const mode = $("astVoiceBargeIn");
+      const sens = $("astVoiceBargeInSens");
+      if (mode && document.activeElement !== mode && document.activeElement !== sens) {
+        mode.value = ["smart", "full", "commands", "off"].includes(cfgAst.voiceBargeInMode)
+          ? cfgAst.voiceBargeInMode : (cfgAst.voiceBargeIn === false ? "off" : "commands");
+      }
+      if (sens && document.activeElement !== sens) {
+        sens.value = ["low", "medium", "high"].includes(cfgAst.voiceBargeInSensitivity)
+          ? cfgAst.voiceBargeInSensitivity : "medium";
+      }
+    }
+    updateVoiceBargeInHint(smartDiag, cfgAst ? cfgAst.enabled !== false : undefined);
+  }
+
+  let lastSmartBargeDiag;
+  let lastAssistantEnabled = true;
+  // При локальном переключении используем последнюю полученную диагностику.
+  function updateVoiceBargeInHint(smartDiag, assistantEnabled) {
+    if (smartDiag !== undefined) lastSmartBargeDiag = smartDiag;
+    if (assistantEnabled !== undefined) lastAssistantEnabled = assistantEnabled;
+    const mode = $("astVoiceBargeIn")?.value;
     const hints = {
+      smart: "Прерывание только при подтверждении человеческой речи (Silero VAD) с сохранением начала фразы. Бытовые шумы игнорируются; команды «стоп», «замолчи», «хватит» работают сразу.",
       full: "Прерывание при обнаружении речи. Риск остановки из-за эха. Команды: «стоп», «замолчи», «хватит».",
       commands: "Команды остановки: «стоп», «замолчи», «хватит». Перебивание словом «Алиса» пока ненадёжно.",
       off: "Голосовые прерывания отключены, включая команды остановки и обращение по имени во время ответа."
     };
-    if ($("astVoiceBargeInHint")) {
-      $("astVoiceBargeInHint").textContent = hints[$("astVoiceBargeIn")?.value] || hints.commands;
+    let text = hints[mode] || hints.commands;
+    if (mode === "smart" && lastAssistantEnabled && lastSmartBargeDiag?.vadReady === false) {
+      text += " Сейчас детектор речи недоступен — активны только команды остановки.";
+    }
+    const hint = $("astVoiceBargeInHint");
+    if (hint && hint.textContent !== text) hint.textContent = text;
+    const row = $("astVoiceBargeInSensRow");
+    if (row) row.hidden = mode !== "smart";
+    const sensHint = $("astVoiceBargeInSensHint");
+    if (mode === "smart" && sensHint) {
+      const descriptions = {
+        low: "Строгий фильтр для шумной комнаты: минимум ложных остановок, требует чуть более разборчивого начала фразы.",
+        medium: "Сбалансированная защита от бытовых шумов и отзывчивость на обычную речь.",
+        high: "Быстрый отклик на короткие и тихие реплики с отсевом не-речевых шумов."
+      };
+      const description = descriptions[$("astVoiceBargeInSens")?.value] || descriptions.medium;
+      const sensText = description + " Речь из ТВ может распознаваться как голос.";
+      if (sensHint.textContent !== sensText) sensHint.textContent = sensText;
     }
   }
-  if ($("astVoiceBargeIn")) {
-    $("astVoiceBargeIn").addEventListener("change", () => {
+  for (const id of ["astVoiceBargeIn", "astVoiceBargeInSens"]) {
+    $(id)?.addEventListener("change", () => {
       updateVoiceBargeInHint();
       scheduleConfigPush("assistant");
     });
-    updateVoiceBargeInHint();
   }
+  updateVoiceBargeInHint();
 
   function describeDelivery() {
     const hint = ({

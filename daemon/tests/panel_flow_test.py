@@ -808,6 +808,87 @@ def hdmi_modes(browser):
     print("OK HDMI reconnect, refresh, explicit mode, exact 4:2:0, fallback and unplug")
 
 
+# Проверяет режимы и чувствительность умного перебивания на узком и широком экранах,
+# включая сохранение в /api/config, перезагрузку, телеметрию VAD и отсутствие переполнения.
+def smart_barge_in(browser):
+    for w, h in [(320, 568), (1280, 800)]:
+        ui = Panel(browser, w, h)
+        cfg = ui.status["config"]["assistant"]
+        cfg.update(enabled=True, wakeWordEnabled=True)
+        p = ui.page
+        p.reload()
+        p.locator("#quickMenu summary").click()
+        p.locator("#panelMode [data-level=full]").click()
+        if p.locator("#quickMenu").evaluate("el => el.open"):
+            p.locator("#quickMenu summary").click()
+        ui.navigate("alice")
+        details_summary = p.locator("#tab-alice details.adv-details > summary").filter(
+            has_text="Инженерные параметры ассистента"
+        )
+        details_summary.click()
+        mode = p.locator("#astVoiceBargeIn")
+        sens = p.locator("#astVoiceBargeInSens")
+        sens_row = p.locator("#astVoiceBargeInSensRow")
+        hint = p.locator("#astVoiceBargeInHint")
+        sens_hint = p.locator("#astVoiceBargeInSensHint")
+        assert mode.is_visible() and mode.input_value() == "commands"
+        assert sens_row.is_hidden()
+        assert "Команды остановки" in hint.inner_text()
+
+        with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+            mode.select_option("smart")
+        sens_row.wait_for()
+        assert sens.is_visible() and sens.input_value() == "medium"
+        assert "Silero VAD" in hint.inner_text()
+        assert "Сбалансированная защита" in sens_hint.inner_text() and "Речь из ТВ" in sens_hint.inner_text()
+        assert ui.writes("config")[-1]["assistant"]["voiceBargeInMode"] == "smart"
+        assert ui.writes("config")[-1]["assistant"]["voiceBargeInSensitivity"] == "medium"
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
+
+        for value, expected in [("low", "Строгий фильтр"), ("high", "Быстрый отклик")]:
+            with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+                sens.select_option(value)
+            assert ui.writes("config")[-1]["assistant"]["voiceBargeInMode"] == "smart"
+            assert ui.writes("config")[-1]["assistant"]["voiceBargeInSensitivity"] == value
+            sens_text = sens_hint.inner_text()
+            assert expected in sens_text and "Речь из ТВ" in sens_text
+
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
+        p.reload()
+        ui.navigate("alice")
+        details_summary.click()
+        assert mode.input_value() == "smart"
+        assert sens_row.is_visible() and sens.input_value() == "high"
+        assert "Быстрый отклик" in sens_hint.inner_text() and "Речь из ТВ" in sens_hint.inner_text()
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
+
+        ui.status["assistant"]["smartBargeIn"] = {
+            "vadReady": False, "sensitivity": "high", "triggered": 0, "noiseRejected": 0
+        }
+        p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
+        p.wait_for_function("() => astVoiceBargeInHint.textContent.includes('детектор речи недоступен')")
+        assert "активны только команды остановки" in hint.inner_text()
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), (w, h)
+
+        ui.status["assistant"]["smartBargeIn"]["vadReady"] = True
+        p.evaluate('data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})', ui.status)
+        p.wait_for_function("() => !astVoiceBargeInHint.textContent.includes('детектор речи недоступен')")
+        assert "Silero VAD" in hint.inner_text()
+
+        for next_mode in ("commands", "full", "off"):
+            if mode.input_value() != "smart":
+                with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+                    mode.select_option("smart")
+                sens_row.wait_for()
+            with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+                mode.select_option(next_mode)
+            sens_row.wait_for(state="hidden")
+            assert ui.writes("config")[-1]["assistant"]["voiceBargeInMode"] == next_mode
+
+        ui.close()
+        print("OK smart barge-in mode, sensitivity, reload, VAD telemetry and layout", w, h)
+
+
 def main():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE"), args=["--mute-audio"])
@@ -827,6 +908,7 @@ def main():
             yandex_devices(browser)
             ring_and_volume(browser)
             hdmi_modes(browser)
+            smart_barge_in(browser)
         finally:
             browser.close()
 

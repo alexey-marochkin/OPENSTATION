@@ -68,8 +68,10 @@ int main() {
     source.assistant.openai_api_key = "private-example";
     source.assistant.openai_voice = "coral";
     source.assistant.voice_barge_in_mode = "commands";
+    source.assistant.voice_barge_in_sensitivity = "high";
     target.assistant.openai_voice = "ash";
     target.assistant.voice_barge_in_mode = "off";
+    target.assistant.voice_barge_in_sensitivity = "low";
     source.assistant.gemini_api_key = "private-example";
     source.assistant.cloud_api_key = "private-example";
     source.assistant.memory_notes = {"private-example"};
@@ -97,6 +99,7 @@ int main() {
     assert(restore(copy, target, digest));
     assert(target.assistant.openai_voice == "coral");
     assert(target.assistant.voice_barge_in_mode == "commands");
+    assert(target.assistant.voice_barge_in_sensitivity == "high");
     assert(target.audio.mic_muted && target.mqtt.password == "preserved");
     assert(target.led_ring.brightness == 71 && target.audio.eq_bands[0] == 2.5f);
     assert(target.alarms.size() == 1 && target.alarms.front().label == "Утро");
@@ -104,9 +107,11 @@ int main() {
     assert(!target.led_screen.face_background && !target.led_screen.face_emotions && !target.led_screen.face_effects);
     auto legacy = copy;
     legacy["settings"]["assistant"].obj_val.erase("voiceBargeInMode");
+    legacy["settings"]["assistant"].obj_val.erase("voiceBargeInSensitivity");
     legacy["settings"]["assistant"].obj_val.erase("openaiVoice");
     legacy["settings"]["assistant"]["freeBargeIn"] = Value::make_bool(true);
     target.assistant.openai_voice = "ash";
+    target.assistant.voice_barge_in_sensitivity = "low";
     for (const auto* k : {"faceStyle","faceGlitches","faceEffects","faceBackground","faceEmotions"})
         legacy["settings"]["ledScreen"].obj_val.erase(k);
     legacy["settings"].obj_val.erase("night");
@@ -118,6 +123,30 @@ int main() {
     assert(restore(legacy,target,digest) && target.led_screen.face_style == "cat");
     assert(target.assistant.openai_voice == "ash");
     assert(target.assistant.voice_barge_in_mode == "commands");
+    assert(target.assistant.voice_barge_in_sensitivity == "low");
+    // Бэкап с режимом smart и выбранной чувствительностью восстанавливается точно.
+    source.assistant.voice_barge_in_mode = "smart";
+    source.assistant.voice_barge_in_sensitivity = "high";
+    auto smart_backup = backup(source, "2.0.0", digest);
+    DaemonConfig smart_target;
+    assert(restore(smart_backup, smart_target, digest));
+    assert(smart_target.assistant.voice_barge_in_mode == "smart");
+    assert(smart_target.assistant.voice_barge_in_sensitivity == "high");
+    // Старый бэкап, в котором есть voiceBargeInMode, но ещё нет voiceBargeInSensitivity, не ломает SHA/round-trip.
+    auto no_sens = smart_backup;
+    no_sens["settings"]["assistant"].obj_val.erase("voiceBargeInSensitivity");
+    const auto no_sens_body = no_sens["settings"].dump(-1);
+    no_sens["sha256"] = Value::make_str(digest(no_sens_body.data(), no_sens_body.size()));
+    smart_target.assistant.voice_barge_in_sensitivity = "low";
+    assert(restore(no_sens, smart_target, digest));
+    assert(smart_target.assistant.voice_barge_in_mode == "smart");
+    assert(smart_target.assistant.voice_barge_in_sensitivity == "low");
+    // Невалидная чувствительность в бэкапе должна отклоняться round-trip проверкой.
+    auto bad_sens = smart_backup;
+    bad_sens["settings"]["assistant"]["voiceBargeInSensitivity"] = Value::make_str("ultra");
+    const auto bad_sens_body = bad_sens["settings"].dump(-1);
+    bad_sens["sha256"] = Value::make_str(digest(bad_sens_body.data(), bad_sens_body.size()));
+    assert(!restore(bad_sens, smart_target, digest));
     source.night.enabled=true;
     source.night.volume=18;
     source.led_screen.pixel_frames=std::string(3200,'2');

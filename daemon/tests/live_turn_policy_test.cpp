@@ -481,5 +481,105 @@ int main() {
     assert(is_goodnight_or_farewell_sleep_phrase("Алиса, выполни сценарий спокойной ночи", "алиса"));
     assert(!is_goodnight_or_farewell_sleep_phrase("Спокойной ночи малыши?", "алиса"));
 
+    // Калибровка параметров и политика умного перебивания BargeInGate::feed_smart.
+    {
+        assert(parse_smart_barge_sensitivity("low") == SmartBargeSensitivity::Low);
+        assert(parse_smart_barge_sensitivity("medium") == SmartBargeSensitivity::Medium);
+        assert(parse_smart_barge_sensitivity("high") == SmartBargeSensitivity::High);
+        assert(parse_smart_barge_sensitivity("") == SmartBargeSensitivity::Medium);
+        assert(parse_smart_barge_sensitivity("unknown") == SmartBargeSensitivity::Medium);
+
+        const auto p_high = smart_barge_params(SmartBargeSensitivity::High);
+        const auto p_med = smart_barge_params(SmartBargeSensitivity::Medium);
+        const auto p_low = smart_barge_params(SmartBargeSensitivity::Low);
+        assert(p_high.raw_min_rms == 55.0f && p_high.raw_noise_mult == 1.9f &&
+               p_high.vad_threshold == 0.42f && p_high.min_voiced_windows == 4 && p_high.min_speech_frames == 8);
+        assert(p_med.raw_min_rms == 60.0f && p_med.raw_noise_mult == 2.0f &&
+               p_med.vad_threshold == 0.55f && p_med.min_voiced_windows == 5 && p_med.min_speech_frames == 10);
+        assert(p_low.raw_min_rms == 75.0f && p_low.raw_noise_mult == 2.3f &&
+               p_low.vad_threshold == 0.68f && p_low.min_voiced_windows == 7 && p_low.min_speech_frames == 13);
+
+        assert(!smart_barge_energy_above_threshold(200, 30, SmartBargeSensitivity::Low, 70, 20));
+        assert(smart_barge_energy_above_threshold(200, 30, SmartBargeSensitivity::High, 56, 20));
+
+        BargeInGate smart;
+        // Без воспроизведения шлюз всегда пропускает аудио и сбрасывается.
+        assert(smart.feed_smart(50, 20, false, true, true, true, SmartBargeSensitivity::Medium,
+                                false, 0.0f, false, 50, 20) == BargeInGate::Result::Pass);
+        // Выключенный режим или отсутствие VQE при Echo Guard блокируют перебивание.
+        assert(smart.feed_smart(500, 20, true, true, true, false, SmartBargeSensitivity::High,
+                                true, 0.99f, false, 500, 20) == BargeInGate::Result::Drop);
+        assert(smart.feed_smart(500, 20, true, false, true, true, SmartBargeSensitivity::High,
+                                true, 0.99f, false, 500, 20) == BargeInGate::Result::Drop);
+
+        // Продолжительный громкий шум с низкой вероятностью VAD не вызывает перебивание
+        // и генерирует ровно один импульс frame_noise_rejected на эпизод.
+        int noise_rejected_events = 0;
+        for (int i = 0; i < 60; ++i) {
+            const bool eval = (i % 2 == 1);
+            const auto r = smart.feed_smart(900, 30, true, true, true, true,
+                                            SmartBargeSensitivity::High, eval, 0.12f, false, 300, 30);
+            assert(r == BargeInGate::Result::Drop);
+            if (eval) assert(smart.frame_noise_trim && smart.speech_frames == 1);
+            if (smart.frame_noise_rejected) ++noise_rejected_events;
+        }
+        assert(noise_rejected_events == 1 && !smart.latched && smart.voiced_windows == 0);
+
+        // Короткая тишина завершает шумовой эпизод, следующий шум снова учитывается.
+        assert(smart.feed_smart(10, 30, true, true, true, true, SmartBargeSensitivity::High,
+                                false, 0.0f, false, 10, 30) == BargeInGate::Result::Drop);
+        assert(smart.speech_frames == 0 && !smart.noise_episode_active);
+        assert(smart.feed_smart(900, 30, true, true, true, true, SmartBargeSensitivity::High,
+                                true, 0.10f, false, 300, 30) == BargeInGate::Result::Drop);
+        assert(smart.frame_noise_rejected);
+
+        // Сразу после шума приходит уверенная речь: срабатывает TriggerBargeIn, затем Pass.
+        bool triggered = false;
+        for (int i = 0; i < 16 && !triggered; ++i) {
+            const bool eval = ((i + 1) * 320 / 512) > (i * 320 / 512);
+            const auto r = smart.feed_smart(600, 30, true, true, true, true,
+                                            SmartBargeSensitivity::Medium, eval, 0.90f, false, 200, 30);
+            if (r == BargeInGate::Result::TriggerBargeIn) triggered = true;
+        }
+        assert(triggered && smart.latched);
+        assert(smart.feed_smart(600, 30, true, true, true, true, SmartBargeSensitivity::Medium,
+                                false, 0.0f, false, 200, 30) == BargeInGate::Result::Pass);
+
+        // Подтверждённое эхо полностью сбрасывает накопленный речевой эпизод.
+        smart.reset();
+        for (int i = 0; i < 6; ++i) {
+            assert(smart.feed_smart(600, 30, true, true, true, true, SmartBargeSensitivity::Medium,
+                                    (i % 2 == 1), 0.95f, false, 220, 30) == BargeInGate::Result::Drop);
+        }
+        assert(smart.voiced_windows > 0 && smart.speech_frames > 0);
+        assert(smart.feed_smart(600, 30, true, true, true, true, SmartBargeSensitivity::Medium,
+                                true, 0.95f, /*echo_explained=*/true, 220, 30) == BargeInGate::Result::Drop);
+        assert(smart.frame_echo_rejected && smart.voiced_windows == 0 && smart.speech_frames == 0);
+
+        // Одиночный провал VAD (глухой согласный) терпим, но не допускает триггера на этом кадре;
+        // два подряд неречевых окна откатывают voiced_windows.
+        smart.reset();
+        for (int i = 0; i < 4; ++i) {
+            assert(smart.feed_smart(600, 30, true, true, true, true, SmartBargeSensitivity::High,
+                                    true, 0.85f, false, 200, 30) == BargeInGate::Result::Drop);
+        }
+        assert(smart.voiced_windows == 4);
+        for (int i = 0; i < 3; ++i) {
+            assert(smart.feed_smart(600, 30, true, true, true, true, SmartBargeSensitivity::High,
+                                    false, 0.0f, false, 200, 30) == BargeInGate::Result::Drop);
+        }
+        // На 8-м кадре unvoiced_streak становится 1 -> триггер блокируется, voiced_windows=4 сохраняется.
+        assert(smart.feed_smart(600, 30, true, true, true, true, SmartBargeSensitivity::High,
+                                true, 0.10f, false, 200, 30) == BargeInGate::Result::Drop);
+        assert(smart.voiced_windows == 4 && smart.unvoiced_streak == 1);
+        // Второе подряд неречевое окно уменьшает voiced_windows: 4 -> 3.
+        assert(smart.feed_smart(600, 30, true, true, true, true, SmartBargeSensitivity::High,
+                                true, 0.10f, false, 200, 30) == BargeInGate::Result::Drop);
+        assert(smart.voiced_windows == 3 && smart.unvoiced_streak == 2);
+        // Следующее речевое окно восстанавливает voiced_windows=4, unvoiced_streak=0 и даёт TriggerBargeIn.
+        assert(smart.feed_smart(600, 30, true, true, true, true, SmartBargeSensitivity::High,
+                                true, 0.85f, false, 200, 30) == BargeInGate::Result::TriggerBargeIn);
+    }
+
     return 0;
 }

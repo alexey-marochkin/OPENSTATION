@@ -411,8 +411,11 @@ void DaemonConfig::sanitize_and_validate() {
             if (clean.size() >= 256) break;
         }
         assistant.openai_api_key = std::move(clean);
-        if (!is_one_of(assistant.voice_barge_in_mode, {"full", "commands", "off"})) {
+        if (!is_one_of(assistant.voice_barge_in_mode, {"smart", "full", "commands", "off"})) {
             assistant.voice_barge_in_mode = "commands";
+        }
+        if (!is_one_of(assistant.voice_barge_in_sensitivity, {"low", "medium", "high"})) {
+            assistant.voice_barge_in_sensitivity = "medium";
         }
         if (!is_one_of(assistant.openai_model, {"gpt-realtime-2.1-mini", "gpt-realtime-2.1", openai_live::kModel})) {
             LOGW("Config", "Unknown OpenAI model '%s', falling back to gpt-realtime-2.1-mini", assistant.openai_model.c_str());
@@ -861,8 +864,9 @@ json::Value DaemonConfig::to_json() const {
     ast["agentMode"] = Value::make_bool(assistant.agent_mode);
     ast["echoGuard"] = Value::make_bool(assistant.echo_guard);
     ast["voiceBargeInMode"] = Value::make_str(assistant.voice_barge_in_mode);
+    ast["voiceBargeInSensitivity"] = Value::make_str(assistant.voice_barge_in_sensitivity);
     ast["voiceBargeIn"] = Value::make_bool(assistant.voice_commands_enabled()); // legacy clients
-    ast["freeBargeIn"] = Value::make_bool(assistant.full_voice_barge_in()); // upstream compatibility view
+    ast["freeBargeIn"] = Value::make_bool(assistant.speech_voice_barge_in()); // upstream compatibility view
     ast["quietWhisperReply"] = Value::make_bool(assistant.quiet_whisper_reply);
     ast["speakerRecognition"] = Value::make_bool(assistant.speaker_recognition);
     ast["preRollMs"] = Value::make_int(assistant.pre_roll_ms);
@@ -1315,8 +1319,11 @@ void DaemonConfig::from_json(const json::Value& v) {
             else if (!assistant.voice_commands_enabled()) assistant.voice_barge_in_mode = "commands";
         } else if (auto* legacy = ast->get("freeBargeIn"); legacy && legacy->is_bool()) {
             // Legacy booleans never opt a saved configuration into full speech interruption.
-            if (!legacy->as_bool() && assistant.full_voice_barge_in()) assistant.voice_barge_in_mode = "commands";
+            if (!legacy->as_bool() && assistant.speech_voice_barge_in()) assistant.voice_barge_in_mode = "commands";
             else if (legacy->as_bool() && !assistant.voice_commands_enabled()) assistant.voice_barge_in_mode = "commands";
+        }
+        if (auto* x = ast->get("voiceBargeInSensitivity"); x && x->is_str()) {
+            assistant.voice_barge_in_sensitivity = x->as_str();
         }
         if (auto* x = ast->get("quietWhisperReply"); x && x->is_bool()) assistant.quiet_whisper_reply = x->as_bool();
         if (auto* x = ast->get("speakerRecognition"); x && x->is_bool()) assistant.speaker_recognition = x->as_bool();

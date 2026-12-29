@@ -52,6 +52,16 @@ public:
         pcm_.insert(pcm_.end(), samples, samples + count);
     }
 
+    // Сохраняет не более keep_frames последних кадров в окне без установки флага trimmed_.
+    void trim_to_recent_frames(size_t keep_frames) {
+        if (keep_frames > pcm_.size() / kFrameSamples) return;
+        const size_t max_samples = keep_frames * kFrameSamples;
+        if (pcm_.size() > max_samples) {
+            const size_t drop = pcm_.size() - max_samples;
+            pcm_.erase(pcm_.begin(), pcm_.begin() + static_cast<ptrdiff_t>(drop));
+        }
+    }
+
     std::vector<int16_t> take() {
         std::vector<int16_t> out;
         out.swap(pcm_);

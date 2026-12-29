@@ -136,6 +136,11 @@ int main() {
     }
     assert(defaults.assistant.agent_mode == true);
     assert(defaults.assistant.voice_barge_in_mode == "commands");
+    assert(defaults.assistant.voice_barge_in_sensitivity == "medium");
+    assert(defaults.assistant.voice_commands_enabled());
+    assert(!defaults.assistant.full_voice_barge_in());
+    assert(!defaults.assistant.smart_voice_barge_in());
+    assert(!defaults.assistant.speech_voice_barge_in());
     const auto parse_patch = [](const char* text) {
         json::Value value;
         assert(json::Parser::parse(text, value));
@@ -173,7 +178,7 @@ int main() {
     assert(!music_settings.assistant.quick_music_commands);
     // Modes survive save/load for both backends; unrelated patches preserve them.
     for (const char* provider : {"openai", "gemini"}) {
-        for (const char* mode : {"full", "commands", "off"}) {
+        for (const char* mode : {"smart", "full", "commands", "off"}) {
             DaemonConfig c;
             json::Value patch = json::Value::make_obj();
             patch["assistant"]["mode"] = json::Value::make_str(provider);
@@ -184,6 +189,8 @@ int main() {
             assert(c.assistant.voice_barge_in_mode == mode);
             assert(c.assistant.voice_commands_enabled() == (std::string(mode) != "off"));
             assert(c.assistant.full_voice_barge_in() == (std::string(mode) == "full"));
+            assert(c.assistant.smart_voice_barge_in() == (std::string(mode) == "smart"));
+            assert(c.assistant.speech_voice_barge_in() == (std::string(mode) == "smart" || std::string(mode) == "full"));
             DaemonConfig restored;
             restored.from_json(c.to_json());
             restored.sanitize_and_validate();
@@ -191,6 +198,18 @@ int main() {
             restored.from_json(parse_patch(R"({"assistant":{"followUpSec":5}})"));
             assert(restored.assistant.voice_barge_in_mode == mode);
         }
+    }
+    // Чувствительность умного перебивания проходит round-trip, невалидная откатывается к medium.
+    for (const char* sens : {"low", "medium", "high"}) {
+        DaemonConfig c, restored;
+        json::Value patch = json::Value::make_obj();
+        patch["assistant"]["voiceBargeInSensitivity"] = json::Value::make_str(sens);
+        c.from_json(patch);
+        c.sanitize_and_validate();
+        assert(c.assistant.voice_barge_in_sensitivity == sens);
+        restored.from_json(c.to_json());
+        restored.sanitize_and_validate();
+        assert(restored.assistant.voice_barge_in_sensitivity == sens);
     }
     {
         DaemonConfig c;
@@ -201,6 +220,9 @@ int main() {
         c.from_json(parse_patch(R"({"assistant":{"voiceBargeInMode":"invalid"}})"));
         c.sanitize_and_validate();
         assert(c.assistant.voice_barge_in_mode == "commands");
+        c.from_json(parse_patch(R"({"assistant":{"voiceBargeInSensitivity":"extreme"}})"));
+        c.sanitize_and_validate();
+        assert(c.assistant.voice_barge_in_sensitivity == "medium");
     }
     assert(defaults.network.wifi_adb_enabled == true);
     assert(defaults.assistant.gemini_model == "gemini-4-live");
@@ -579,6 +601,33 @@ int main() {
         patch["assistant"]["voiceBargeIn"] = json::Value::make_bool(false);
         modes.from_json(patch);
         assert(modes.assistant.voice_barge_in_mode == "off");
+
+        // Режим smart совместим с legacy freeBargeIn / voiceBargeIn и побеждает при явном указании.
+        patch = json::Value::make_obj();
+        patch["assistant"]["voiceBargeInMode"] = json::Value::make_str("smart");
+        patch["assistant"]["voiceBargeInSensitivity"] = json::Value::make_str("high");
+        patch["assistant"]["voiceBargeIn"] = json::Value::make_bool(false);
+        patch["assistant"]["freeBargeIn"] = json::Value::make_bool(false);
+        modes.from_json(patch);
+        assert(modes.assistant.smart_voice_barge_in());
+        assert(!modes.assistant.full_voice_barge_in());
+        assert(modes.assistant.speech_voice_barge_in());
+        assert(modes.assistant.voice_commands_enabled());
+        assert(modes.assistant.voice_barge_in_sensitivity == "high");
+        const auto smart_saved = modes.to_json();
+        const auto* smart_ast = smart_saved.get("assistant");
+        assert(smart_ast && smart_ast->get("voiceBargeIn")->as_bool() && smart_ast->get("freeBargeIn")->as_bool());
+        assert(smart_ast->get("voiceBargeInSensitivity")->as_str() == "high");
+        // Импорт freeBargeIn=false без voiceBargeInMode переводит smart в commands.
+        patch = json::Value::make_obj();
+        patch["assistant"]["freeBargeIn"] = json::Value::make_bool(false);
+        modes.from_json(patch);
+        assert(modes.assistant.voice_barge_in_mode == "commands");
+        // Импорт freeBargeIn=true сам по себе не включает smart или full.
+        patch = json::Value::make_obj();
+        patch["assistant"]["freeBargeIn"] = json::Value::make_bool(true);
+        modes.from_json(patch);
+        assert(modes.assistant.voice_barge_in_mode == "commands");
     }
 
 }

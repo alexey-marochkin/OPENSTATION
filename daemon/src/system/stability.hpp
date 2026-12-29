@@ -60,8 +60,8 @@ inline Value preferences(const DaemonConfig& cfg) {
     copy("input", {"rotaryInvert","rotaryStep","actionShort","actionLong","remoteShort",
         "remoteLong","remoteDouble","remoteLeftLong","remoteRightLong","remoteBackLong","remotePlayDouble"});
     copy("assistant", {"name","wakePhrase","voiceName","quickCommands","kwsKeywords",
-        "kwsThreshold","kwsScore","chimeEnabled","echoGuard","voiceBargeInMode","freeBargeIn","openaiVoice","quietWhisperReply",
-        "speakerRecognition","preRollMs","followUpSec","maxSessionSec","vadSilenceMs"});
+        "kwsThreshold","kwsScore","chimeEnabled","echoGuard","voiceBargeInMode","voiceBargeInSensitivity",
+        "freeBargeIn","openaiVoice","quietWhisperReply","speakerRecognition","preRollMs","followUpSec","maxSessionSec","vadSilenceMs"});
     out["night"] = all["night"];
     out["ledScreen"]["pixelFrames"] = Value::make_str(cfg.led_screen.pixel_frames);
     out["alarms"] = all["alarms"];
@@ -99,6 +99,7 @@ inline bool restore(const Value& file, DaemonConfig& candidate, Hash hash) {
     // without enabling full speech interruption on import.
     if (const auto* ast=data->get("assistant"); ast && ast->is_obj()) {
         if (!ast->get("openaiVoice")) expected["assistant"].obj_val.erase("openaiVoice");
+        if (!ast->get("voiceBargeInSensitivity")) expected["assistant"].obj_val.erase("voiceBargeInSensitivity");
         if (!ast->get("voiceBargeInMode")) {
             expected["assistant"].obj_val.erase("voiceBargeInMode");
             if (const auto* flag=ast->get("freeBargeIn"); flag && flag->is_bool())

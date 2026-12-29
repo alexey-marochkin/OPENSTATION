@@ -35,12 +35,15 @@ inline bool probe_confirmed(const json::Value& request) {
 // Останавливаем старый поток при переключении протокола или изменении допуска к микрофону.
 inline bool settings_changed(const AssistantConfig& a, const AssistantConfig& b) {
     return selected(a) != selected(b) || (selected(a) &&
-        (a.openai_api_key != b.openai_api_key || a.voice_barge_in_mode != b.voice_barge_in_mode || a.echo_guard != b.echo_guard));
+        (a.openai_api_key != b.openai_api_key || a.voice_barge_in_mode != b.voice_barge_in_mode ||
+         a.voice_barge_in_sensitivity != b.voice_barge_in_sensitivity || a.echo_guard != b.echo_guard));
 }
 
 // Вместо запрещённого ввода отправляем тишину той же длины. MUTE останавливает всю сессию.
-inline bool allow_input(const AssistantConfig& cfg, bool playback, bool vqe_input, bool echo_detected) {
-    return !playback || (cfg.full_voice_barge_in() && vqe_input && !(cfg.echo_guard && echo_detected));
+inline bool allow_input(const AssistantConfig& cfg, bool playback, bool vqe_input, bool echo_detected,
+                        bool smart_speech_latched = false) {
+    return !playback || (vqe_input && !(cfg.echo_guard && echo_detected) &&
+        (cfg.full_voice_barge_in() || (cfg.smart_voice_barge_in() && smart_speech_latched)));
 }
 
 struct Audio {

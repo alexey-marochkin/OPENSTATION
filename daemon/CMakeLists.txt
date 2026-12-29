@@ -88,6 +88,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/assistant/chatgpt_standby.cpp
         src/assistant/giga_ezh_spotter.cpp
         src/assistant/giga_am_asr.cpp
+        src/assistant/silero_barge_vad.cpp
         src/assistant/wake_word.cpp
         src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
@@ -650,13 +651,20 @@ if(OPENSTATION_BUILD_TESTS)
                 src/assistant/assistant_manager.cpp src/assistant/assistant_catalog.cpp
                 src/assistant/chatgpt_standby.cpp src/assistant/openai_live.cpp src/assistant/openai_realtime.cpp
                 src/assistant/gemini_live_parser.cpp src/assistant/wake_word.cpp src/assistant/giga_am_asr.cpp
-                src/assistant/giga_ezh_spotter.cpp src/assistant/offline_asr.cpp src/assistant/agent_runner.cpp
+                src/assistant/giga_ezh_spotter.cpp src/assistant/silero_barge_vad.cpp src/assistant/offline_asr.cpp src/assistant/agent_runner.cpp
                 src/assistant/proxy_selector.cpp src/net/http_client.cpp src/net/grounded_search.cpp
                 src/net/web_tools.cpp src/config.cpp src/assistant/chatgpt_oauth.cpp src/system/station_helpers.cpp)
             target_include_directories(chatgpt_manager_test PRIVATE third_party/onnxruntime)
             target_link_libraries(chatgpt_manager_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads ${CMAKE_DL_LIBS})
             set_tests_properties(chatgpt_manager_test PROPERTIES TIMEOUT 60)
         endif()
+
+        openstation_add_test(smart_barge_vad_test
+            tests/smart_barge_vad_test.cpp
+            src/assistant/silero_barge_vad.cpp
+        )
+        target_include_directories(smart_barge_vad_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime")
+        target_link_libraries(smart_barge_vad_test PRIVATE ${CMAKE_DL_LIBS})
 
         openstation_add_test(http_connect_timeout_test tests/http_connect_timeout_test.cpp src/net/http_client.cpp)
         target_link_libraries(http_connect_timeout_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)

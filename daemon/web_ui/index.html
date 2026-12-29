@@ -1397,11 +1397,21 @@
                   <div class="form-row">
                     <label for="astVoiceBargeIn">Голосовое перебивание агента</label>
                     <select id="astVoiceBargeIn" aria-describedby="astVoiceBargeInHint">
+                      <option value="smart">Умное</option>
                       <option value="full">Полное</option>
                       <option value="commands" selected>По командам</option>
                       <option value="off">Выкл.</option>
                     </select>
-                    <div class="hint" id="astVoiceBargeInHint" aria-live="polite">Обращение по выбранному имени прерывает ответ; имя + «стоп» завершает диалог. Произвольная речь ответ не прерывает.</div>
+                    <div class="hint" id="astVoiceBargeInHint" aria-live="polite">Команды остановки: «стоп», «замолчи», «хватит». Перебивание словом «Алиса» пока ненадёжно.</div>
+                  </div>
+                  <div class="form-row" id="astVoiceBargeInSensRow" hidden>
+                    <label for="astVoiceBargeInSens">Чувствительность умного перебивания</label>
+                    <select id="astVoiceBargeInSens" aria-describedby="astVoiceBargeInSensHint">
+                      <option value="low">Низкая</option>
+                      <option value="medium" selected>Средняя</option>
+                      <option value="high">Высокая</option>
+                    </select>
+                    <div class="hint" id="astVoiceBargeInSensHint" aria-live="polite"></div>
                   </div>
                   <div data-provider="gemini">
                     <div class="form-row">

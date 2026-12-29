@@ -396,6 +396,116 @@ test("assistant controls show the effective persona settings for each provider",
   }
 });
 
+// Запускаем обработчики формы и синхронизацию с телеметрией в одном контексте.
+function voiceBargeInControls() {
+  const document = {activeElement: null}, saves = [];
+  const select = value => ({value, addEventListener(event, callback) { this[event] = callback; }});
+  const nodes = {
+    astVoiceBargeIn: select("commands"), astVoiceBargeInHint: {}, astVoiceBargeInSensRow: {},
+    astVoiceBargeInSens: select("medium"), astVoiceBargeInSensHint: {}
+  };
+  const sync = vm.runInNewContext(fragment("app.js", "function syncVoiceBargeIn(", "function describeDelivery(") +
+    "\nsyncVoiceBargeIn", {
+      $: id => nodes[id], document, canSyncAssistantChoice: () => !saves.length,
+      scheduleConfigPush: section => saves.push(section)
+    });
+  return {sync, saves, document, mode: nodes.astVoiceBargeIn, hint: nodes.astVoiceBargeInHint,
+    row: nodes.astVoiceBargeInSensRow, sens: nodes.astVoiceBargeInSens, sensHint: nodes.astVoiceBargeInSensHint};
+}
+
+test("Перебивание: чувствительность доступна только в умном режиме, у каждого режима своя подсказка", () => {
+  const {sync, mode, hint, row, sens, sensHint, saves} = voiceBargeInControls();
+  assert.equal(row.hidden, true);
+  for (const [value, expected] of Object.entries({
+    smart: /Silero VAD.*сохранением начала фразы.*Бытовые шумы.*«стоп», «замолчи», «хватит»/,
+    full: /обнаружении речи.*Риск остановки из-за эха/,
+    commands: /Команды остановки.*«Алиса» пока ненадёжно/,
+    off: /Голосовые прерывания отключены, включая команды остановки/
+  })) {
+    sync({voiceBargeInMode: value});
+    assert.equal(mode.value, value);
+    assert.match(hint.textContent, expected);
+    assert.equal(row.hidden, value !== "smart");
+  }
+  mode.value = "smart";
+  mode.change();
+  assert.equal(row.hidden, false);
+  for (const [value, expected] of Object.entries({
+    low: /Строгий фильтр для шумной комнаты/, medium: /Сбалансированная защита от бытовых шумов/,
+    high: /Быстрый отклик на короткие и тихие реплики/
+  })) {
+    sens.value = value;
+    sens.change();
+    assert.match(sensHint.textContent, expected);
+    assert.match(sensHint.textContent, /Речь из ТВ может распознаваться как голос/);
+  }
+  assert.deepEqual(saves, ["assistant", "assistant", "assistant", "assistant"]);
+});
+
+test("Перебивание: статус VAD приходит без настроек и сохраняется при локальной смене режима", () => {
+  const {sync, mode, hint, sens, row} = voiceBargeInControls();
+  const cfg = {voiceBargeInMode: "smart", voiceBargeInSensitivity: "low"};
+  const warning = /Сейчас детектор речи недоступен — активны только команды остановки/;
+  sync({...cfg, enabled: false}, {vadReady: false});
+  assert.doesNotMatch(hint.textContent, warning);
+  sync(undefined, {vadReady: false});
+  assert.doesNotMatch(hint.textContent, warning);
+  sync({...cfg, enabled: true}, {vadReady: true});
+  assert.doesNotMatch(hint.textContent, warning);
+  sync(undefined, {vadReady: false});
+  assert.match(hint.textContent, warning);
+  mode.value = "commands";
+  mode.change();
+  assert.doesNotMatch(hint.textContent, warning);
+  assert.equal(row.hidden, true);
+  mode.value = "smart";
+  mode.change();
+  assert.match(hint.textContent, warning);
+  sens.value = "high";
+  sens.change();
+  assert.match(hint.textContent, warning);
+  sync(cfg, {vadReady: true});
+  assert.doesNotMatch(hint.textContent, warning);
+  assert.equal(sens.value, "high");
+});
+
+test("Перебивание: телеметрия учитывает фокус, прежний флаг и значения по умолчанию", () => {
+  const {sync, mode, row, sens, document} = voiceBargeInControls();
+  sync({voiceBargeInMode: "smart", voiceBargeInSensitivity: "low"});
+  document.activeElement = mode;
+  sync({voiceBargeInMode: "full", voiceBargeInSensitivity: "high"});
+  assert.equal(mode.value, "smart");
+  assert.equal(sens.value, "high");
+  document.activeElement = sens;
+  sync({voiceBargeIn: false});
+  assert.equal(row.hidden, false);
+  assert.equal(sens.value, "high");
+  document.activeElement = null;
+  sync({voiceBargeIn: false});
+  assert.equal(mode.value, "off");
+  assert.equal(sens.value, "medium");
+  sync({voiceBargeInMode: "unknown", voiceBargeInSensitivity: "unknown"});
+  assert.equal(mode.value, "commands");
+  assert.equal(sens.value, "medium");
+});
+
+test("Перебивание: в настройки ассистента попадают и режим, и выбранная чувствительность", () => {
+  const code = fragment("app.js", 'if (want("assistant") && $("astEnabled"))', 'if (want("assistantMode")');
+  const nodes = {astEnabled: {checked: true}, astKeyRow: {hidden: true}, astVoiceBargeIn: {}, astVoiceBargeInSens: {}};
+  for (const [mode, sensitivity] of [["smart", "low"], ["smart", "medium"], ["smart", "high"], ["off", "high"]]) {
+    nodes.astVoiceBargeIn.value = mode;
+    nodes.astVoiceBargeInSens.value = sensitivity;
+    const payload = {};
+    vm.runInNewContext(code, {
+      $: id => nodes[id] || {value: ""}, payload, state: {}, want: section => section === "assistant",
+      uiProviderMode: () => "openai", providerOf: cfg => cfg.mode, providerEntry: () => ({}),
+      assistantSelection: () => ({mode: "openai"}), getWakePhrase: () => "alisa", currentMemoryNotes: []
+    });
+    assert.equal(payload.assistant.voiceBargeInMode, mode);
+    assert.equal(payload.assistant.voiceBargeInSensitivity, sensitivity);
+  }
+});
+
 test("audio settings preserve native input with an empty select and allow explicit changes", () => {
   const code = fragment("app.js", 'if (want("audio") && $("eqPreset"))', 'if (want("location")');
   for (const [selected, expected] of [["", "stock_vqe"], ["stock_vqe", "stock_vqe"], ["aaudio", "aaudio"], ["alsa_16ch", "alsa_16ch"]]) {
