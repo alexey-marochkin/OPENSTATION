@@ -2,6 +2,7 @@
 #include "assistant/ca_roots_fallback.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "utils/logger.hpp"
+#include "net/bounded_resolver.hpp"
 
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
@@ -211,10 +212,19 @@ std::string resolve_redirect_url(const ParsedUrl& base, const std::string& locat
 }
 
 int connect_tcp(const std::string& host,
+                [[maybe_unused]] const std::string& authority,
+                [[maybe_unused]] bool verified,
                 int port,
                 int timeout_ms,
                 const std::atomic<bool>* abort_req,
                 std::string& err_out) {
+#ifdef OPENSTATION_TCP_RUST_ABI
+    const auto result = resolver::os_tls_connect(host.c_str(), authority.c_str(), port, timeout_ms,
+            resolver::TcpProfile::Http, verified,
+            {abort_req, nullptr, nullptr, resolver::openstation_read_stop});
+    err_out = result.error;
+    return result.fd;
+#else
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -222,9 +232,11 @@ int connect_tcp(const std::string& host,
     snprintf(port_str, sizeof(port_str), "%d", port);
 
     struct addrinfo* res = nullptr;
-    int gai = getaddrinfo(host.c_str(), port_str, &hints, &res);
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
+    int gai = resolver::resolve(host.c_str(), port_str, hints, &res, std::min(timeout_ms, 5000), abort_req);
     if (gai != 0 || !res) {
-        err_out = std::string("DNS failed: ") + gai_strerror(gai);
+        err_out = aborted(abort_req) ? "aborted" : std::string("DNS failed: ") + gai_strerror(gai);
         return -1;
     }
 
@@ -237,8 +249,6 @@ int connect_tcp(const std::string& host,
     }
 
     int last_err = ETIMEDOUT;
-    auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
     for (struct addrinfo* p : order) {
         if (aborted(abort_req)) {
             freeaddrinfo(res);
@@ -285,6 +295,7 @@ int connect_tcp(const std::string& host,
     freeaddrinfo(res);
     err_out = std::string("TCP connect failed: ") + strerror(last_err);
     return -1;
+#endif
 }
 
 struct BioCtx {
@@ -401,7 +412,7 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         deadline = std::min(request_deadline, std::chrono::steady_clock::now() +
                                              std::chrono::milliseconds(req.connect_timeout_ms));
     }
-    int fd = connect_tcp(tcp_host, u.port, std::max(500, rem_ms()), req.abort_req, conn_err);
+    int fd = connect_tcp(tcp_host, u.host, use_tls && req.verify_tls, u.port, rem_ms(), req.abort_req, conn_err);
     if (fd < 0) {
         resp.error = conn_err;
         return resp;

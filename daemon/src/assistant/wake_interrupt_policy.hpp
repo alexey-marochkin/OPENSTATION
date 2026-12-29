@@ -8,6 +8,9 @@
 #include <sstream>
 #include <utility>
 #include <vector>
+#ifdef OPENSTATION_RUST_WAKE
+#include "assistant/wake_ffi.hpp"
+#endif
 
 namespace openstation {
 
@@ -20,6 +23,13 @@ struct WakeCapturePolicy {
     bool local_echo_checked;
     bool guard_playback;
 };
+
+enum class WakeKeywordAction { Ignore, Start, Interrupt, Stop };
+
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_WAKE_PARITY)
+#ifdef OPENSTATION_WAKE_PARITY
+namespace legacy_wake {
+#endif
 
 inline WakeCapturePolicy wake_capture_policy(int64_t now_ms, int64_t last_reference_ms,
                                              bool playback_or_tail, bool drained,
@@ -48,8 +58,6 @@ inline bool allow_voice_reply_tail(bool idle, bool playback, bool commands_enabl
     return idle && playback && commands_enabled && !cancelled;
 }
 
-enum class WakeKeywordAction { Ignore, Start, Interrupt, Stop };
-
 // Выбирает действие по распознанному имени или стоп-слову с учётом состояния ответа и будильника.
 // При name_only=true отдельные стоп-слова подавляются во время ответа/сессии, но продолжают
 // останавливать звонящий будильник или таймер вне ответа (idle && !reply_pending).
@@ -59,10 +67,8 @@ inline WakeKeywordAction wake_keyword_action(bool stop_word, bool wake_enabled,
                                              bool alarm_ringing = false,
                                              bool name_only = false) {
     if (stop_word) {
-        if (alarm_ringing && (!name_only || (idle && !reply_pending))) {
-            return WakeKeywordAction::Stop;
-        }
-        if (name_only) return WakeKeywordAction::Ignore;
+        if (name_only && (!idle || reply_pending)) return WakeKeywordAction::Ignore;
+        if (alarm_ringing) return WakeKeywordAction::Stop;
         return (!idle || reply_pending) && interrupt_enabled ? WakeKeywordAction::Stop : WakeKeywordAction::Ignore;
     }
     if (!wake_enabled) return WakeKeywordAction::Ignore;
@@ -115,7 +121,68 @@ inline std::string named_stop_continuations(const std::string& names, const std:
     return result;
 }
 
+#ifdef OPENSTATION_WAKE_PARITY
+} // namespace legacy_wake
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_WAKE
+inline WakeCapturePolicy wake_capture_policy(int64_t now_ms, int64_t last_reference_ms,
+                                             bool playback_or_tail, bool drained,
+                                             bool vqe_input, bool echo_aligned,
+                                             bool wake_command) {
+    int64_t next = 0;
+    const uint8_t flags = wake_ffi::os_wake_capture(now_ms, last_reference_ms, playback_or_tail,
+                                                   drained, vqe_input, echo_aligned, wake_command, &next);
+    return {next, (flags & 1) != 0, (flags & 2) != 0};
+}
+
+inline bool pause_wake_for_session_start(bool from_name, bool commands_enabled) {
+    return wake_ffi::os_wake_pause(from_name, commands_enabled);
+}
+
+inline bool allow_voice_reply_tail(bool idle, bool playback, bool commands_enabled, bool cancelled) {
+    return wake_ffi::os_wake_reply_tail(idle, playback, commands_enabled, cancelled);
+}
+
+// Применяем ограничение до вызова Rust, сохраняя исходный ABI из шести аргументов.
+inline WakeKeywordAction wake_keyword_action(bool stop_word, bool wake_enabled,
+                                             bool interrupt_enabled, bool idle,
+                                             bool reply_pending,
+                                             bool alarm_ringing = false,
+                                             bool name_only = false) {
+    if (stop_word && name_only && (!idle || reply_pending)) return WakeKeywordAction::Ignore;
+    return static_cast<WakeKeywordAction>(wake_ffi::os_wake_action(
+        stop_word, wake_enabled, interrupt_enabled, idle, reply_pending, alarm_ringing));
+}
+
+inline std::string with_voice_stop_keywords(std::string keywords, int sensitivity) {
+    uint8_t suffix[96];
+    const size_t len = wake_ffi::os_wake_stops(sensitivity, suffix, sizeof(suffix));
+    if (len <= sizeof(suffix)) keywords.append(reinterpret_cast<const char*>(suffix), len);
+    return keywords;
+}
+
+inline std::string named_stop_continuations(const std::string& names, const std::string& stops) {
+    return wake_ffi::render([&](uint8_t* data, size_t size) {
+        return wake_ffi::os_wake_continuations(wake_ffi::view(names), wake_ffi::view(stops), data, size);
+    });
+}
+
+struct WakeKeywordCooldown {
+    int64_t name_ms = -10000;
+    int64_t stop_ms = -10000;
+    bool accept(const std::string& keyword, int64_t now_ms) {
+        return wake_ffi::os_wake_accept(wake_ffi::view(keyword), now_ms, &name_ms, &stop_ms);
+    }
+};
+#endif
+
 // Match nearby playback, not every word ever spoken in a long reply.
+#ifdef OPENSTATION_WAKE_PARITY
+namespace legacy_wake {
+#endif
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_WAKE_PARITY)
 struct WakePlaybackKeywords {
     static constexpr int64_t kEchoWindowMs = 1500;
     std::vector<std::pair<std::string, int64_t>> recent;
@@ -138,5 +205,38 @@ struct WakePlaybackKeywords {
         });
     }
 };
+#endif
+#ifdef OPENSTATION_WAKE_PARITY
+} // namespace legacy_wake
+#endif
+
+#ifdef OPENSTATION_RUST_WAKE
+struct WakePlaybackKeywords {
+    static constexpr int64_t kEchoWindowMs = 1500;
+    std::vector<std::pair<std::string, int64_t>> recent;
+    void clear() { recent.clear(); }
+    void prune(int64_t now_ms) {
+        recent.erase(std::remove_if(recent.begin(), recent.end(), [=](const auto& entry) {
+            return wake_ffi::os_wake_window(now_ms, entry.second) == 0;
+        }), recent.end());
+    }
+    void record(const std::string& keyword, int64_t now_ms) {
+        prune(now_ms);
+        for (auto& entry : recent) if (entry.first == keyword) { entry.second = now_ms; return; }
+        recent.emplace_back(keyword, now_ms);
+    }
+    bool contains(const std::string& keyword, int64_t now_ms) {
+        // Keep future references for the following mic frames, without counting
+        // them in the current window. Compact the vector in the same pass.
+        bool found = false;
+        recent.erase(std::remove_if(recent.begin(), recent.end(), [&](const auto& entry) {
+            const auto state = wake_ffi::os_wake_window(now_ms, entry.second);
+            if (state == 1 && entry.first == keyword) found = true;
+            return state == 0;
+        }), recent.end());
+        return found;
+    }
+};
+#endif
 
 } // namespace openstation

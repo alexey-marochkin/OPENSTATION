@@ -43,7 +43,7 @@ void catalog(bool ha, bool yandex) {
         auto declarations = build_tool_decls(cfg, provider, Value::make_arr(), opts);
         std::set<std::string> names;
         for (const auto& decl : declarations.arr_val) names.insert(decl.get("name")->as_str());
-        for (const char* name : {"ha_get_states", "ha_get_history", "ha_get_statistics", "ha_call_service"})
+        for (const char* name : {"ha_get_states", "ha_list_services", "ha_get_history", "ha_get_statistics", "ha_call_service"})
             assert(bool(names.count(name)) == ha);
         for (const char* name : {"yandex_iot_devices", "yandex_iot_control"})
             assert(bool(names.count(name)) == yandex);
@@ -51,6 +51,8 @@ void catalog(bool ha, bool yandex) {
     }
     const auto prompt = build_system_prompt_text(cfg, false, {}, {}, 1735732800, opts);
     assert((prompt.find("ha_get_states") != std::string::npos) == ha);
+    assert((prompt.find("ha_list_services") != std::string::npos) == ha);
+    assert((prompt.find("knownRoutes") != std::string::npos) == (ha && yandex));
     assert((prompt.find("yandex_iot_devices") != std::string::npos) == yandex);
 }
 
@@ -60,14 +62,59 @@ void check_action() {
     assert(json::Parser::parse(R"({"ok":true,"response":{"status":"ok","devices":[{"id":"unit-one","capabilities":[{"type":"devices.capabilities.on_off","state":{"instance":"on","action_result":{"status":"DONE"}}}]}]}})", reply));
     const auto check = [&]{ return verify_yandex_action_result(reply, "unit-one", "devices.capabilities.on_off", "on"); };
     assert(check().confirmed_done);
-    assert(!verify_yandex_action_result(reply, "unit-two").confirmed_done);
+    assert(!verify_yandex_action_result(reply, "unit-two", "devices.capabilities.on_off", "on").confirmed_done);
+    assert(!verify_yandex_action_result(reply, "unit-one").confirmed_done);
     assert(!verify_yandex_action_result(reply, "unit-one", "devices.capabilities.range", "brightness").confirmed_done);
-    auto& result = reply["response"]["devices"].arr_val[0]["capabilities"].arr_val[0]["state"]["action_result"];
+    auto& device = reply["response"]["devices"].arr_val[0];
+    auto& cap = device["capabilities"].arr_val[0];
+    auto& result = cap["state"]["action_result"];
+    device["action_result"] = result;
+    cap["state"].obj_val.erase("instance");
+    assert(!check().confirmed_done);
+    cap["state"]["instance"] = Value::make_str("on");
+    cap.obj_val.erase("type");
+    assert(!check().confirmed_done);
+    cap["type"] = Value::make_str("devices.capabilities.on_off");
     result["status"] = Value::make_str("ERROR");
-    result["error_code"] = Value::make_str("DEVICE_NOT_FOUND");
-    assert(!check().confirmed_done && check().not_found_or_denied);
+    result["error_message"] = Value::make_str("private-device-info");
+    YandexIotConfig cfg;
+    cfg.enabled = true;
+    cfg.token = "fake-yandex";
+    auto http = [&](const HttpClientRequest&) {
+        HttpClientResponse r;
+        r.ok = true;
+        r.status_code = 200;
+        r.body = reply["response"].dump(-1);
+        return r;
+    };
+    for (const char* code : {"DEVICE_NOT_FOUND", "FORBIDDEN"}) {
+        result["error_code"] = Value::make_str(code);
+        const auto raw = check();
+        assert(!raw.confirmed_done && raw.explicit_error && raw.not_found_or_denied && raw.error_code == code);
+        assert(raw.error_message.find("private-device-info") == std::string::npos);
+        const auto response = yandex_iot_control_with(cfg, http, "unit-one", "devices.capabilities.on_off", "on", Value::make_bool(true));
+        assert(response.http_status == 502 && response.body.get("errorCode") && response.body.get("errorCode")->as_str() == code);
+        const auto failure = verify_yandex_action_result(response.body, "unit-one", "devices.capabilities.on_off", "on");
+        assert(!failure.confirmed_done && failure.explicit_error && failure.not_found_or_denied && failure.error_code == code);
+        assert(failure.error_message == response.body.get("error")->as_str());
+        assert(!verify_yandex_action_result(reply, "unit-two", "devices.capabilities.on_off", "on").not_found_or_denied);
+        assert(!verify_yandex_action_result(reply, "unit-one", "devices.capabilities.range", "on").not_found_or_denied);
+        assert(!verify_yandex_action_result(reply, "unit-one", "devices.capabilities.on_off", "brightness").not_found_or_denied);
+    }
+    device["action_result"] = cap["action_result"] = result;
+    result["status"] = Value::make_str("DONE");
+    assert(check().confirmed_done && !check().not_found_or_denied);
     reply.obj_val.erase("response");
     assert(!check().confirmed_done);
+    reply["ok"] = Value::make_bool(false);
+    reply["error"] = Value::make_str("DEVICE_NOT_FOUND в ответе другого устройства");
+    reply["errorCode"] = Value::make_str("TIMEOUT");
+    assert(check().explicit_error && !check().not_found_or_denied);
+    reply.obj_val.erase("errorCode");
+    assert(!check().not_found_or_denied);
+    cfg.disabled_device_ids.insert("unit-one");
+    const auto disabled = yandex_iot_control_with(cfg, http, "unit-one", "devices.capabilities.on_off", "on", Value::make_bool(true));
+    assert(disabled.http_status == 403 && verify_yandex_action_result(disabled.body, "unit-one").not_found_or_denied);
 }
 } // namespace
 
@@ -84,6 +131,11 @@ int main() {
     assert(home_assistant_diagnostics(ha).dump(-1).find(ha.token) == std::string::npos);
     Services services;
     auto http = [&](const HttpClientRequest& req) { return services(req); };
+    auto disabled = y;
+    disabled.enabled = false;
+    const auto unavailable = yandex_iot_devices_with_cross_search(disabled, {}, http, "люстру");
+    assert(!unavailable.get("ok")->as_bool() && unavailable.get("configured")->as_bool());
+    assert(!unavailable.get("enabled")->as_bool() && services.yandex_reads == 0);
     const auto single = yandex_iot_devices_with_cross_search(y, {}, http, "люстру");
     assert(services.ha_reads == 0 && services.yandex_reads == 1);
     assert(single.get("totalMatched")->as_int() == 1 && single.dump(-1).find("hidden-unit") == std::string::npos);

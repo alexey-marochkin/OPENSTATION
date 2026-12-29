@@ -369,13 +369,11 @@ inline YandexActionVerdict verify_yandex_action_result(const json::Value& contro
     const auto* ok_v = control_body.get("ok");
     if (!ok_v || !ok_v->is_bool() || !ok_v->as_bool(false)) {
         verdict.explicit_error = true;
-        if (const auto* err = control_body.get("error"); err && err->is_str()) {
-            verdict.error_message = err->as_str();
-            if (verdict.error_message.find("отключено") != std::string::npos ||
-                verdict.error_message.find("DEVICE_NOT_FOUND") != std::string::npos) {
-                verdict.not_found_or_denied = true;
-            }
-        }
+        verdict.error_message = yandex_iot_detail::str_field(control_body, "error");
+        verdict.error_code = yandex_iot_detail::str_field(control_body, "errorCode");
+        // Клиент проверил код для нужной операции; локальный запрет возвращается без кода.
+        verdict.not_found_or_denied = verdict.error_code == "DEVICE_NOT_FOUND" || verdict.error_code == "FORBIDDEN" ||
+            (verdict.error_code.empty() && verdict.error_message == "Управление этим устройством отключено на станции.");
         return verdict;
     }
 
@@ -389,80 +387,16 @@ inline YandexActionVerdict verify_yandex_action_result(const json::Value& contro
         verdict.error_code = st->as_str();
         if (const auto* msg = resp->get("message"); msg && msg->is_str()) verdict.error_message = msg->as_str();
         if (verdict.error_message.empty()) verdict.error_message = "Яндекс Умный дом вернул статус: " + verdict.error_code;
-        if (verdict.error_code == "DEVICE_NOT_FOUND") verdict.not_found_or_denied = true;
         return verdict;
     }
 
-    const auto* devices = resp->get("devices");
-    if (!devices || !devices->is_arr() || devices->arr_val.empty()) {
-        return verdict;
-    }
-
-    const json::Value* matched_dev = nullptr;
-    for (const auto& d : devices->arr_val) {
-        if (!d.is_obj()) continue;
-        const auto* id = d.get("id");
-        if (id && id->is_str() && id->as_str() == device_id) {
-            matched_dev = &d;
-            break;
-        }
-    }
-    if (!matched_dev) {
+    // Успех и отказ относятся к маршруту только при совпадении id, type и instance.
+    if (device_id.empty() || capability_type.empty() || instance.empty()) return verdict;
+    verdict.confirmed_done = yandex_iot_detail::action_done(*resp, device_id, capability_type, instance, &verdict.error_code);
+    if (!verdict.error_code.empty()) {
         verdict.explicit_error = true;
-        verdict.error_code = "DEVICE_MISSING_IN_RESPONSE";
-        verdict.error_message = "Яндекс Умный дом не подтвердил выполнение команды для устройства";
-        return verdict;
-    }
-
-    auto read_ar = [&](const json::Value& ar, bool& saw_done) -> bool {
-        if (!ar.is_obj()) return true;
-        const auto* st = ar.get("status");
-        const std::string status = (st && st->is_str()) ? st->as_str() : "";
-        if (status == "DONE") {
-            saw_done = true;
-            return true;
-        }
-        verdict.explicit_error = true;
-        if (const auto* ec = ar.get("error_code"); ec && ec->is_str()) verdict.error_code = ec->as_str();
-        if (const auto* em = ar.get("error_message"); em && em->is_str()) verdict.error_message = em->as_str();
-        if (verdict.error_code.empty()) verdict.error_code = status.empty() ? "ACTION_FAILED" : status;
-        if (verdict.error_message.empty()) {
-            verdict.error_message = "Команда Яндекс Умного дома не выполнена (" + verdict.error_code + ")";
-        }
-        if (verdict.error_code == "DEVICE_NOT_FOUND" || verdict.error_code == "FORBIDDEN") {
-            verdict.not_found_or_denied = true;
-        }
-        return false;
-    };
-
-    bool saw_done = false;
-    if (const auto* dev_ar = matched_dev->get("action_result"); dev_ar && dev_ar->is_obj()) {
-        if (!read_ar(*dev_ar, saw_done)) return verdict;
-    }
-
-    if (const auto* caps = matched_dev->get("capabilities"); caps && caps->is_arr()) {
-        for (const auto& cap : caps->arr_val) {
-            if (!cap.is_obj()) continue;
-            const auto* ctype = cap.get("type");
-            const bool type_ok = capability_type.empty() || !ctype || !ctype->is_str() || ctype->as_str() == capability_type;
-            if (const auto* cap_ar = cap.get("action_result"); cap_ar && cap_ar->is_obj()) {
-                bool local_done = false;
-                if (!read_ar(*cap_ar, local_done)) return verdict;
-                if (local_done && type_ok) saw_done = true;
-            }
-            if (const auto* state = cap.get("state"); state && state->is_obj()) {
-                const auto* inst = state->get("instance");
-                const bool inst_ok = instance.empty() || !inst || !inst->is_str() || inst->as_str() == instance;
-                if (const auto* ar = state->get("action_result"); ar && ar->is_obj()) {
-                    bool local_done = false;
-                    if (!read_ar(*ar, local_done)) return verdict;
-                    if (local_done && type_ok && inst_ok) saw_done = true;
-                }
-            }
-        }
-    }
-    if (saw_done && !verdict.explicit_error) {
-        verdict.confirmed_done = true;
+        verdict.not_found_or_denied = true;
+        verdict.error_message = "Команда Яндекс Умного дома не выполнена (" + verdict.error_code + ")";
     }
     return verdict;
 }
@@ -953,7 +887,7 @@ inline json::Value search_yandex_read_only(const YandexIotConfig& yiot,
     if (!yandex_iot_is_configured(yiot)) {
         out["checked"] = Value::make_bool(false);
         out["ok"] = Value::make_bool(false);
-        out["error"] = Value::make_str("Яндекс Умный дом не настроен или выключен.");
+        out["error"] = yandex_iot_detail::disconnected(yiot).body["error"];
         return out;
     }
 
@@ -1175,17 +1109,9 @@ inline json::Value yandex_iot_devices_with_cross_search(const YandexIotConfig& y
                                                         const HomeDeviceRouteStore* route_store = nullptr) {
     using json::Value;
     const std::string trimmed_q = ha_trim_copy(query);
-    const bool yiot_cfg = yandex_iot_is_configured(yiot);
     const bool ha_cfg = ha_is_configured(ha);
 
-    Value res;
-    if (yiot_cfg) {
-        auto info = yandex_iot_fetch_info_with(yiot, http_fn, abort_req, /*manage=*/false);
-        res = std::move(info.body);
-    } else {
-        res = yandex_iot_detail::err_result_body("Яндекс Умный дом не настроен или выключен.");
-        res["configured"] = Value::make_bool(false);
-    }
+    Value res = yandex_iot_fetch_info_with(yiot, http_fn, abort_req, /*manage=*/false).body;
 
     const bool y_ok = res.is_obj() && res.get("ok") && res.get("ok")->as_bool(false);
     if (y_ok && out_yandex_full_raw) *out_yandex_full_raw = res;

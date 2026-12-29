@@ -329,7 +329,7 @@ static void test_family(const char* path) {
     assert(model.load(path, libs));
     auto read_pcm = [&](const std::string& name) {
         std::ifstream input(std::string(base)+"/"+name+".pcm",std::ios::binary);
-        VoicePcm pcm(64000);
+        SpeakerPcm pcm(64000);
         assert(input);
         input.read(reinterpret_cast<char*>(pcm.data()),pcm.size()*2);
         pcm.resize(input.gcount()/2);

@@ -89,7 +89,7 @@
             <span class="station-label" data-edition>OpenStation</span>
           </div>
         </div>
-        <button type="button" class="bar-action" id="findSettings" aria-label="Найти настройку" aria-haspopup="dialog">
+        <button type="button" class="bar-action" id="findSettings" aria-label="Каталог и поиск настроек" aria-haspopup="dialog">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
           <span>Найти настройку</span>
           <kbd aria-hidden="true">Ctrl K</kbd>
@@ -112,6 +112,7 @@
               <button type="button" class="seg" data-level="simple">Основные</button>
               <button type="button" class="seg" data-level="full">Все настройки</button>
             </div>
+            <button type="button" id="openSettingsCatalog" class="btn" aria-haspopup="dialog" aria-controls="settingsFinder">Каталог настроек <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
             <div class="nav-group-title">Быстрые действия</div>
             <div class="badges">
               <button type="button" class="btn btn-sm" id="badgeVol" aria-haspopup="dialog" aria-controls="volumeDialog" disabled>Громкость —</button>
@@ -127,8 +128,15 @@
       </header>
 
       <div class="conn-banner" id="connBanner" role="status" hidden>
-        <div><b>Станция не отвечает</b><span id="connBannerSub">Переподключаемся…</span></div>
+        <div><b id="connBannerTitle">Станция не отвечает</b><span id="connBannerSub">Переподключаемся…</span></div>
         <button class="btn btn-sm" id="btnConnRetry" type="button">Повторить</button>
+      </div>
+      <div class="conn-banner" id="settingsReadWarning" role="alert" hidden>
+        <div><b id="settingsReadTitle">Не удалось прочитать настройки</b>
+          <span id="settingsReadDetail">Сохранение приостановлено. Исходный файл сохранён.</span>
+        </div>
+        <button class="btn btn-sm" type="button" id="settingsReload">Прочитать снова</button>
+        <button class="btn btn-sm" type="button" id="settingsRecover" hidden>Из копии</button>
       </div>
       <div class="alarm-banner" id="alarmBanner" role="alert" hidden>
         <div><b id="alarmBannerTitle">Будильник</b><span id="alarmBannerSub"></span></div>
@@ -266,6 +274,21 @@
             <button class="seg" type="button" data-provider="tidal" aria-pressed="false">Tidal</button>
             <button class="seg" type="button" data-provider="navidrome" aria-pressed="false">Navidrome</button>
             <button class="seg" type="button" data-provider="radio" aria-pressed="false">Радио</button>
+          </div>
+          <div class="dash-fader" id="musicVolumeBar" role="group" aria-label="Громкость станции">
+            <button type="button" id="musicMute" data-fire="volSilence" aria-label="Выключить звук" disabled>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 9h4l5-4v14l-5-4H3Z"/><path class="sound-waves" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5a10 10 0 0 1 0 14"/><path class="sound-off" d="m16 9 6 6m-6 0 6-6"/>
+              </svg>
+            </button>
+            <button type="button" id="musicQuieter" data-step="-5" aria-label="Тише" disabled>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>
+            </button>
+            <input id="musicVol" type="range" min="0" max="100" step="1" value="0" aria-label="Громкость станции" disabled />
+            <button type="button" id="musicLouder" data-step="5" aria-label="Громче" disabled>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+            <button type="button" id="musicPercent" aria-haspopup="dialog" aria-controls="volumeDialog" disabled>—</button>
           </div>
         </div>
         <div id="musicYandexLogin">
@@ -822,7 +845,7 @@
                 <label for="astPcModel">Название модели на ПК</label>
                 <input type="text" id="astPcModel" placeholder="Имя из списка моделей сервера" autocomplete="off" />
               </div>
-              <p class="hint">Нужен сервер с API OpenAI по HTTP в доверенной домашней сети. Станция добавит /v1/chat/completions. Текст передаётся без шифрования.</p>
+              <p class="hint">Нужен совместимый с OpenAI сервер в доверенной домашней сети. Станция добавит /v1/chat/completions. Модели с поддержкой вызова функций могут управлять станцией и устройствами. Текст, сведения о станции и результаты команд передаются по HTTP без шифрования.</p>
             </div>
             <div id="astCloudFields" hidden>
               <div class="cloud-custom-tabs-bar">
@@ -907,10 +930,8 @@
               </div>
             </div>
             <div id="astChatGptOAuthFields" hidden>
-              <div class="status-banner warn" id="cgOauthBanner" style="margin-bottom:10px">
-                Экспериментальный режим по подписке ChatGPT Plus/Pro (OAuth). Голосовая модель OpenAI Realtime с инструментами станции (при недоступности Realtime — Codex + озвучка).
-              </div>
-              <div class="status-banner" id="cgOauthStatus" style="margin-bottom:10px">Аккаунт ChatGPT не подключён</div>
+              <p class="hint" id="cgOauthBanner">Экспериментальный режим. Если голосовая связь Realtime недоступна, станция озвучит текстовый ответ Codex.</p>
+              <div class="status-banner" id="cgOauthStatus" role="status" style="margin-bottom:10px">Аккаунт ChatGPT не подключён</div>
               <div id="cgOauthDeviceBox" hidden style="padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--raised);margin-bottom:12px">
                 <p class="hint" style="margin:0 0 8px">1. Откройте ссылку на телефоне или ПК и войдите в ChatGPT:</p>
                 <div style="margin-bottom:10px;overflow-wrap:anywhere;font-size:0.92rem">
@@ -929,7 +950,7 @@
                 <button type="button" class="btn" id="btnCgOauthLogout" hidden>Выйти из ChatGPT</button>
               </div>
               <div class="form-row">
-                <label for="astOauthVoice">Голос OpenAI Realtime</label>
+                <label for="astOauthVoice">Голос ChatGPT</label>
                 <select id="astOauthVoice">
                   <option value="marin">Marin — Женский, естественный (рекомендуется)</option>
                   <option value="coral">Coral — Женский, тёплый</option>
@@ -945,14 +966,18 @@
               </div>
               <div class="form-row">
                 <label for="astOauthRealtimeModel">Голосовая модель Realtime</label>
-                <select id="astOauthRealtimeModel">
+                <select id="astOauthRealtimeModel" aria-describedby="cgRealtimeHint">
                   <option value="gpt-realtime-1.5">gpt-realtime-1.5 (Codex Realtime 1.5 · рекомендуется)</option>
-                  <option value="gpt-live-1.1-codex">gpt-live-1.1-codex (Codex Live 1.1)</option>
+                  <option value="gpt-live-1.1-codex" hidden>gpt-live-1.1-codex (сохранено)</option>
                   <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini (быстрая)</option>
                   <option value="gpt-realtime-2.1">gpt-realtime-2.1 (полная)</option>
-                  <option value="gpt-realtime-mini">gpt-realtime-mini</option>
-                  <option value="gpt-realtime">gpt-realtime</option>
+                  <option value="gpt-realtime-2">gpt-realtime-2 · до 01.06.2027</option>
+                  <option value="gpt-realtime-mini">gpt-realtime-mini · до 20.01.2027</option>
+                  <option value="gpt-realtime">gpt-realtime · до 20.01.2027</option>
+                  <option value="gpt-realtime-mini-2025-12-15">gpt-realtime-mini-2025-12-15 · до 20.01.2027</option>
+                  <option value="gpt-realtime-2025-08-28">gpt-realtime-2025-08-28 · до 20.01.2027</option>
                 </select>
+                <div id="cgRealtimeHint" class="hint">Доступность зависит от аккаунта ChatGPT.</div>
               </div>
               <div class="form-row" id="astOauthStandbyRow">
                 <label class="toggle-row" for="astOauthStandby">
@@ -968,8 +993,8 @@
                 </div>
               </div>
               <div class="form-row">
-                <label for="astOauthModel">Резервная модель Codex (если Realtime недоступен)</label>
-                <select id="astOauthModel">
+                <label for="astOauthModel">Резервная модель Codex</label>
+                <select id="astOauthModel" aria-describedby="cgModelsHint">
                   <option value="gpt-6.2-sol">gpt-6.2-sol (быстрая · рекомендуется)</option>
                   <option value="gpt-6.3-astra">gpt-6.3-astra (флагманская)</option>
                   <option value="gpt-6-luna">gpt-6-luna (лёгкая и быстрая)</option>
@@ -980,12 +1005,13 @@
                   <option value="gpt-6-sol">gpt-6-sol</option>
                   <option value="gpt-5.6-luna">gpt-5.6-luna</option>
                 </select>
+                <div class="hint" id="cgModelsHint" role="status">Встроенный список моделей</div>
               </div>
               <div class="form-row">
-                <label for="astOauthProxy">Маршрут / Smart DNS (для РФ без VPN)</label>
+                <label for="astOauthProxy">Маршрут подключения</label>
                 <input id="astOauthProxy" type="text" maxlength="128" placeholder="smart-auto" autocomplete="off" />
               </div>
-              <p class="hint"><code>smart-auto</code> — авто-маршрут через встроенный Smart DNS (работает из РФ без VPN); <code>direct</code> — напрямую / через ваш VPN на роутере; либо укажите IP/хост своего SNI-прокси.</p>
+              <p class="hint">Для автоматического выбора оставьте <code>smart-auto</code>. Для прямого соединения укажите <code>direct</code>. Можно ввести адрес своего SNI-прокси.</p>
             </div>
             <p class="hint" id="astRouteStatus" role="status"></p>
             <h2>Семейные профили</h2>
@@ -1025,11 +1051,13 @@
             <div class="form-row midi-hide">
               <label for="tvCompanion">Персонажи на телевизоре</label>
               <select id="tvCompanion">
-                <option value="always">В лаунчере и при обращении</option>
-                <option value="active">Только при обращении</option>
+                <option value="always">Все персонажи · всегда</option>
+                <option value="active">Все персонажи · при вызове</option>
+                <option value="alice">Только Алиса · всегда</option>
+                <option value="alice_active">Только Алиса · при вызове</option>
                 <option value="off">Скрыть Алису и помощников</option>
               </select>
-              <span class="hint">Голосовые команды работают в любом режиме.</span>
+              <span class="hint">«Всегда» действует на главном экране. В приложениях Алиса появляется при вызове. Голосовые команды работают даже со скрытыми персонажами.</span>
             </div>
             <div class="hint">Для Gemini доступен поиск по RSS. Поиск OpenAI используется только при выборе OpenAI по API-ключу.</div>
             <div class="form-row">
@@ -1139,11 +1167,15 @@
             </div>
 
             <div class="form-row">
-              <label>Местоположение (для прогноза погоды)</label>
+              <label for="locCity">Город для прогноза погоды</label>
               <div class="input-send-row with-actions">
-                <input type="text" id="locCity" placeholder="Автоопределение по IP..." />
+                <input type="text" id="locCity" placeholder="Введите город" aria-describedby="locCityMode" />
                 <button class="btn btn-sm" id="btnDetectLocation" type="button"><img class="sp-ico" src="/sprites/pin.svg" alt="" aria-hidden="true" /> По IP</button>
                 <button class="btn btn-sm" id="btnTestWeather" type="button"><img class="sp-ico" src="/sprites/sun.svg" alt="" aria-hidden="true" /> Погода</button>
+              </div>
+              <div class="hint" style="margin-top:4px;">
+                <span id="locCityMode" role="status">Введите город или выберите «По IP».</span>
+                <button class="btn btn-sm" id="btnRetryCity" type="button" hidden>Повторить сохранение</button>
               </div>
               <div class="hint" id="weatherTestResult" style="margin-top:4px;"></div>
               <div class="hint">Часовой пояс можно выбрать в мастере настройки или в разделе «Система → Время и часовой пояс» (поддерживается автоопределение по IP и ручной выбор).</div>
@@ -1274,11 +1306,12 @@
                 <div class="form-row toggle-row">
                   <div>
                     <label for="astQuickMusic">Команды без имени во время музыки</label>
-                    <div class="hint">«Стоп», «Дальше», «Пауза», «Тише» и «Громче» во время музыки; «Стоп» / «Хватит» для будильника и таймера работают всегда при включённом голосовом отклике.</div>
+                    <div class="hint">«Тише», «громче», «пауза», «стоп», «следующий» и «предыдущий» работают без интернета. По Bluetooth плеер телефона должен поддерживать управление.</div>
                   </div>
                   <input type="checkbox" id="astQuickMusic" checked />
                 </div>
 
+                <div id="instantVoiceMount"></div>
                 <div class="form-row">
                   <label for="assistantVolume">Громкость голоса ассистента <span id="lblAssistantVolume">Общая</span></label>
                   <input type="range" id="assistantVolume" min="0" max="100" step="1" value="0" />
@@ -1306,7 +1339,7 @@
                 <div class="form-row toggle-row">
                   <div>
                     <label for="astWakeGuard">Защита от ложных пробуждений</label>
-                    <div class="hint">В режиме KWS реже реагирует на похожие слова и упоминания имени в разговоре. Чувствительность команды «стоп» сохраняется.</div>
+                    <div class="hint">Реже реагирует на упоминания имени и команды вроде «тише» или «дальше» в фоновой речи. Чувствительность команды «стоп» сохраняется.</div>
                     <div class="hint" id="astWakeStats"></div>
                   </div>
                   <input type="checkbox" id="astWakeGuard" checked />
@@ -1384,9 +1417,11 @@
                     <select id="astOpenAiModel" aria-describedby="astModelHint">
                       <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini</option>
                       <option value="gpt-realtime-2.1">gpt-realtime-2.1</option>
+                      <option value="gpt-realtime-1.5">gpt-realtime-1.5</option>
+                      <option value="gpt-realtime-2">gpt-realtime-2 · до 01.06.2027</option>
                       <option value="gpt-live-1.2">gpt-live-1.2</option>
                     </select>
-                    <div class="hint">Список моделей приходит от станции. GPT-Live-1.2 работает через платный API, не по подписке ChatGPT.</div>
+                    <div class="hint">Список доступных моделей передаёт станция. GPT-Live-1.2 работает через платный API, не по подписке ChatGPT.</div>
                   </div>
                   <div class="form-row toggle-row">
                     <div>
@@ -1445,7 +1480,7 @@
                     <input type="checkbox" id="astEchoGuard" checked />
                   </div>
                   <div class="form-row">
-                    <label for="astVoiceBargeIn">Голосовое перебивание агента</label>
+                    <label for="astVoiceBargeIn">Как прервать ответ голосом</label>
                     <select id="astVoiceBargeIn" aria-describedby="astVoiceBargeInHint">
                       <option value="name" selected>Только по имени</option>
                       <option value="natural">Естественный диалог</option>
@@ -1469,7 +1504,7 @@
                       <input type="checkbox" id="astGeminiAffective" />
                     </div>
                     <div class="form-row toggle-row">
-                      <label>Проактивное аудио (игнор фонового шума/ТВ)</label>
+                      <label for="astGeminiProactive">Фильтр фоновой речи во время диалога с Gemini</label>
                       <input type="checkbox" id="astGeminiProactive" checked />
                     </div>
                   </div>
@@ -1510,7 +1545,7 @@
                 <button class="seg" data-route="hdmi">HDMI ТВ</button>
               </div>
               <p class="hint" id="routeNow" role="status"></p>
-              <p class="hint">В режиме «Авто» звук идёт на включённый ТВ по HDMI, при выключении возвращается на колонку. <span class="one-hide">В режимах «Колонка» и «Авто» приоритет у подключённых наушников.</span></p>
+              <p class="hint"><span class="one-hide">Для каждого выхода сохраняется своя громкость. </span>В режиме «Авто» включённый ТВ получает звук по HDMI. Когда ТВ выключен, звук возвращается на колонку.<span class="one-hide"> Подключённые наушники имеют приоритет.</span></p>
             </div>
 
             <div class="form-row">
@@ -1722,6 +1757,25 @@
                   <option value="humanoid">Гуманоид</option><option value="cyber_demon">Кибердемон</option>
                   <option value="symbiote">Симбиот</option><option value="cat">Кот</option>
                   <option value="robot">Робот</option><option value="kawaii">Каваи</option>
+                  <option value="vector_alice">Орбита</option>
+                  <option value="kawaii_cat">Котёнок</option>
+                  <option value="bender_bot">Стальной робот</option>
+                  <option value="jarvis_hud">Радар</option>
+                  <option value="alien_ufo">Летающая тарелка</option>
+                  <option value="skull_punk">Панк</option>
+                  <option value="pixel_cool">Тёмные очки</option>
+                  <option value="wall_e">Бинокль</option>
+                  <option value="knight_kitt">Сканер</option>
+                  <option value="fox_kitsune">Лиса</option>
+                  <option value="cozmo_bot">Роботёнок</option>
+                  <option value="bmo_retro">Ретро</option>
+                  <option value="glados_eye">Объектив</option>
+                  <option value="protogen_visor">Визор</option>
+                  <option value="astro_helmet">Космонавт</option>
+                  <option value="dragon_mech">Дракон</option>
+                  <option value="anime_sparkle">Искры</option>
+                  <option value="marshmello_dj">Диджей</option>
+                  <option value="none">Только часы</option>
                 </select>
                 <div class="face-checks">
                   <label><input id="scrBackground" type="checkbox" checked>Фон симбиота</label>
@@ -2068,7 +2122,7 @@
               <div id="yiotQrBox" hidden style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
                 <img id="yiotQr" alt="QR-код для входа в Яндекс" width="184" height="184" style="max-width:100%;height:auto;background:white;border-radius:10px;padding:6px" />
                 <div style="flex:1 1 190px;min-width:0;overflow-wrap:anywhere">
-                  <p class="hint">Сканируйте QR-код или откройте <a href="https://oauth.yandex.ru/device" target="_blank" rel="noopener noreferrer">oauth.yandex.ru/device</a>. Введите код и подтвердите доступ.</p>
+                  <p class="hint">Сканируйте QR-код или откройте <a id="yiotVerification" href="https://oauth.yandex.ru/device" target="_blank" rel="noopener noreferrer">oauth.yandex.ru/device</a>. Введите код и подтвердите доступ.</p>
                   <strong id="yiotUserCode" style="display:block;letter-spacing:.08em;font-size:1.55rem;user-select:all;margin:8px 0"></strong>
                   <span class="hint" id="yiotExpiry" role="timer"></span>
                 </div>
@@ -2078,13 +2132,29 @@
                 <button class="btn btn-sm" type="button" id="btnYiotCancel">Отменить вход</button>
               </div>
             </details>
+            <details id="yiotGuide">
+              <summary>Как получить токен вручную</summary>
+              <ol class="hint">
+                <li>Откройте <a href="https://oauth.yandex.ru/" target="_blank" rel="noopener noreferrer">Яндекс OAuth</a> под аккаунтом, где добавлены устройства. Создайте приложение для веб-сервисов с правами <code>iot:view</code> и <code>iot:control</code>.</li>
+                <li>В поле Redirect URI укажите <code class="yiot-uri">https://oauth.yandex.ru/verification_code</code> и сохраните приложение.</li>
+                <li>Вставьте ClientID ниже и откройте Яндекс. Разрешите доступ, скопируйте токен и вернитесь сюда. Для этого способа Client secret не нужен.</li>
+              </ol>
+              <div class="form-row">
+                <label for="yiotGuideId">ClientID приложения</label>
+                <input id="yiotGuideId" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 символа" aria-describedby="yiotGuideError" />
+                <span id="yiotGuideError" class="hint" role="status"></span>
+              </div>
+              <div class="btn-row">
+                <a class="btn btn-sm" id="yiotAuthorize" target="_blank" rel="noopener noreferrer" aria-disabled="true">Открыть Яндекс для входа</a>
+              </div>
+            </details>
             <div class="form-row">
-              <label for="yiotToken">OAuth-токен Умного дома Яндекса</label>
-              <input type="password" id="yiotToken" placeholder="Вставьте токен" autocomplete="off" aria-describedby="yiotTokenHint yiotError" />
-              <span class="hint" id="yiotTokenHint">Токен хранится на станции и не отображается в этом поле.</span>
+              <label for="yiotToken">OAuth-токен «Дома с Алисой»</label>
+              <input type="password" id="yiotToken" placeholder="Вставьте токен" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="yiotTokenHint yiotError" />
+              <span class="hint" id="yiotTokenHint">Вводите токен только в доверенной сети. Станция проверит доступ перед сохранением. Сохранённый токен не отображается в панели.</span>
             </div>
             <div class="btn-row">
-              <button class="btn btn-sm btn-accent" id="btnYiotSave" type="button">Сохранить токен</button>
+              <button class="btn btn-sm btn-accent" id="btnYiotSave" type="button">Проверить и сохранить</button>
             </div>
           </details>
           <button class="btn btn-sm btn-danger" id="btnYiotClear" type="button" hidden>Удалить токен</button>
@@ -2149,6 +2219,25 @@
                 <button class="btn btn-sm" id="btnHaReconfig" type="button">Изменить подключение</button>
               </div>
             </div>
+            <details id="haResponses" class="ha-responses" hidden>
+              <summary>Ответы сервисов <span id="haResponseCount" class="hint"></span></summary>
+              <p class="hint">Разрешите ассистенту получать данные из Home Assistant и ESPHome. Добавляйте только проверенные сервисы. Вызов может выполнить действие.</p>
+              <div id="haResponseList"></div>
+              <div class="form-row">
+                <label for="haResponseId">Сервис для запроса данных</label>
+                <input type="text" id="haResponseId" placeholder="esphome.voltage_statistics" autocapitalize="off" autocomplete="off" spellcheck="false" maxlength="257">
+              </div>
+              <div class="form-row" id="haResponseChoices" hidden>
+                <label for="haResponsePick">Доступные сервисы</label>
+                <select id="haResponsePick"></select>
+                <div id="haResponseDetail" class="hint"></div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-accent" id="haResponseAdd" type="button">Разрешить</button>
+                <button class="btn" id="haResponseFind" type="button">Найти на сервере</button>
+              </div>
+              <div id="haResponseStatus" class="hint" role="status" aria-live="polite"></div>
+            </details>
           </div>
         </details>
         <details class="card house-service" id="tuyaCard">
@@ -2447,6 +2536,16 @@
                 <h2>Обновления прошивки</h2>
                 <span class="badge ok" id="otaVersionBadge">—</span>
               </div>
+              <div id="otaTrackRow" hidden>
+                <div class="row-between">
+                  <span id="otaTrackLabel">Канал обновлений</span>
+                  <div class="seg-group" id="otaTrackChoices" role="group" aria-labelledby="otaTrackLabel" aria-describedby="otaTrackHint">
+                    <button class="seg" type="button" data-track="stable" aria-pressed="false">Стабильный</button>
+                    <button class="seg" type="button" data-track="beta" aria-pressed="false">Бета</button>
+                  </div>
+                </div>
+                <div class="hint" id="otaTrackHint">Бета-версии могут работать нестабильно. Установка только после подтверждения.</div>
+              </div>
               <div class="status-banner" id="otaStatusBanner">Проверка версии прошивки...</div>
               <div class="ota-progress-wrap" id="otaProgressWrap" style="display:none;">
                 <div class="ota-progress-bar">
@@ -2456,7 +2555,7 @@
               </div>
               <div class="hint" id="otaChangelogBox" style="display:none; margin-bottom:10px;"></div>
               <div class="form-row toggle-row">
-                <label>Автоматически проверять обновления</label>
+                <label for="otaAutoCheck">Автоматически проверять обновления</label>
                 <input type="checkbox" id="otaAutoCheck" checked />
               </div>
               <div class="btn-row">
@@ -2568,6 +2667,7 @@
               <div class="btn-row">
                 <button type="button" class="btn btn-sm btn-accent" id="btnHdmiModeApply" disabled>Применить</button>
                 <button type="button" class="btn btn-sm" id="btnHdmiModeRefresh">Обновить</button>
+                <button type="button" class="btn btn-sm" id="btnHdmiNative" hidden>Настройки экрана на ТВ</button>
               </div>
               <p class="hint" id="hdmiDisplayHint" role="status">Проверяем режимы телевизора…</p>
             </div>
@@ -2592,8 +2692,9 @@
                 </div>
                 <p class="hint" id="dnsProbeInfo" aria-live="polite"></p>
                 <p class="hint">«Сравнить серверы» проверяет сеть без ключа. При автоподборе для Gemini Live станция открывает сеанс с вашим ключом. Голос и сообщения при проверке не отправляются.</p>
-                <label for="sysDnsChoice">Защищённый DNS</label>
+                <label for="sysDnsChoice" class="one-hide">Защищённый DNS</label>
                 <select id="sysDnsChoice">
+                  <optgroup label="Smart DNS">
                   <option value="free.pereval.top">Перевал Smart DNS</option>
                   <option value="dns.malw.link">Malw DNS</option>
                   <option value="xbox-dns.ru">Xbox DNS</option>
@@ -2601,21 +2702,31 @@
                   <option value="dns.comss.one">Comss DNS</option>
                   <option value="dns.dagami.ru">Dagami DNS</option>
                   <option value="dns.magicdns.ru">MagicDNS</option>
+                  <option value="dns.bezmezhau.com">Bezmezhau DNS · фильтр рекламы</option>
+                  </optgroup>
+                  <optgroup label="Общедоступные серверы">
+                  <option value="common.dot.dns.yandex.net">Яндекс DNS · базовый</option>
+                  <option value="unfiltered.joindns4.eu">DNS4EU без фильтрации</option>
                   <option value="one.one.one.one">Cloudflare</option>
                   <option value="dns.google">Google</option>
                   <option value="dns.quad9.net">Quad9</option>
                   <option value="dot.sb">DNS.SB</option>
                   <option value="unfiltered.adguard-dns.com">AdGuard без фильтрации</option>
+                  </optgroup>
+                  <optgroup label="Только вручную">
+                  <option value="security-filter-dns.cleanbrowsing.org">CleanBrowsing · фильтр угроз</option>
                   <option value="custom">Другой сервер</option>
-                  <option value="opportunistic">DNS системы (авто)</option>
+                  <option value="opportunistic">DNS сети · выбор Android</option>
                   <option value="off">Выключить защищённый DNS</option>
+                  </optgroup>
                 </select>
                 <input type="text" id="sysDnsHost" aria-label="Адрес другого DNS-сервера" placeholder="Например, dns.google" autocapitalize="off" spellcheck="false" hidden />
-                <p class="hint">Если закрепить сервер вручную, автоподбор выключится.</p>
+                <p class="hint one-hide">Если закрепить сервер вручную, автоподбор выключится.</p>
                 <div class="btn-row">
                   <button class="btn btn-sm" id="btnApplyDns" type="button">Применить вручную</button>
                 </div>
               </div>
+              <div id="serviceProxyMount"></div>
               <div class="btn-row">
                 <button class="btn btn-accent" id="btnSaveAll">Сохранить имя</button>
                 <button class="btn btn-sm" id="btnSmartOpenWizard" type="button">Мастер настройки</button>
@@ -2984,7 +3095,7 @@
                 <dt>IP-адрес</dt><dd id="wizDiagIp">—</dd>
                 <dt>Имя в сети</dt><dd id="wizDiagMdns">—</dd>
               </dl>
-              <div class="form-row">
+                <div class="form-row one-hide midi-hide">
                 <label for="wizDnsHost">Сервер защищённого DNS</label>
                 <div class="input-send-row">
                   <input type="text" id="wizDnsHost" placeholder="Автоматически" autocapitalize="off" spellcheck="false" />
@@ -3355,8 +3466,12 @@
         <button id="volClose" type="button" aria-label="Закрыть">×</button>
       </div>
       <output for="volQuick" id="volReadout">—</output>
-      <div class="vol-track">
-        <input id="volQuick" type="range" min="0" max="100" step="1" value="0" aria-label="Громкость воспроизведения" aria-orientation="vertical">
+      <div class="vol-adjust">
+        <button id="volLess" type="button" aria-label="Уменьшить громкость">−</button>
+        <div class="vol-track">
+          <input id="volQuick" type="range" min="0" max="100" step="1" value="0" aria-label="Громкость воспроизведения" aria-orientation="vertical">
+        </div>
+        <button id="volMore" type="button" aria-label="Увеличить громкость">+</button>
       </div>
       <button id="volSilence" type="button" class="btn" aria-pressed="false">Без звука</button>
       <div role="status" id="volError" hidden></div>
@@ -3369,5 +3484,6 @@
   <script src="/app.js"></script>
   <script src="/settings.js"></script>
   <script src="/plugins.js"></script>
+  <script type="module" src="/plugin-panel.js"></script>
 </body>
 </html>

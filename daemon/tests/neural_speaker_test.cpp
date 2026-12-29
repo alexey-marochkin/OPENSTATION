@@ -15,7 +15,7 @@ static void check_music() {
     assert(!likely_child({SpeakerCategory::Child,290,0.3f,4,1}));
     assert(!likely_child({SpeakerCategory::Female,215,0.9f,24,1}));
     SpeakerClassifier detector;
-    VoicePcm sample(12000);
+    SpeakerPcm sample(12000);
     for (size_t i=0; i<sample.size(); ++i) sample[i] = static_cast<int16_t>(4000*std::sin(6.283185307*305*i/16000));
     detector.observe(sample.data(), sample.size(), 12, 1000);
     assert(likely_child(detector.snapshot()));
@@ -68,10 +68,10 @@ static void check_profiles() {
 }
 
 // Необязательный стенд: директорий с PCM 16 кГц, имена N-M.pcm (диктор и номер реплики).
-static VoicePcm clip(const std::string& base, int person, int phrase) {
+static SpeakerPcm clip(const std::string& base, int person, int phrase) {
     std::ifstream input(base+"/"+std::to_string(person)+"-"+std::to_string(phrase)+".pcm",std::ios::binary);
     assert(input);
-    VoicePcm x(64000);
+    SpeakerPcm x(64000);
     input.read(reinterpret_cast<char*>(x.data()),x.size()*sizeof(int16_t));
     x.resize(static_cast<size_t>(input.gcount())/sizeof(int16_t));
     assert(x.size()>=3200);
@@ -79,9 +79,9 @@ static VoicePcm clip(const std::string& base, int person, int phrase) {
 }
 
 // Передаём окно небольшими блоками и забираем решение только после завершения фонового расчёта.
-static bool accepted(NeuralSpeaker& speaker, const VoicePcm& pcm, bool vad) {
+static bool accepted(NeuralSpeaker& speaker, const SpeakerPcm& pcm, bool vad) {
     speaker.reset_segment();
-    VoicePcm silence(320);
+    SpeakerPcm silence(320);
     bool passed=false;
     for (size_t off=0;off+320<=pcm.size() && off<12800;off+=320)
         passed |= !speaker.feed(pcm.data()+off,320,true,true,vad).empty();

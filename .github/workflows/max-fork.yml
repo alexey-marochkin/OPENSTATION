@@ -2,7 +2,7 @@ name: Max fork candidate
 
 on:
   push:
-    tags: ['v2.0.46-fork.*']
+    tags: ['v2.0.49-fork.*']
 
 # Тег собирает кандидата, но не публикует его и не переключает канал.
 permissions:
@@ -33,7 +33,7 @@ jobs:
       - name: Проверить базу и сертификаты APK автора
         shell: bash
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v2\.0\.46-fork\.[1-9][0-9]*$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v2\.0\.49-fork\.[1-9][0-9]*$ ]]
           test "$(git ls-remote origin refs/heads/develop | cut -f1)" = "$(git rev-parse HEAD)"
           signer=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           expected=77659745b9d1f6f4c56f6ab8655927c37dbc498799e98dacb6bfa99ead53b0d8
@@ -53,8 +53,9 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_max_fork.py'
           python3 -m unittest discover -s scripts/tests -p 'test_speaker_model.py'
           node --test daemon/tests/*_test.js daemon/tests/*_test.cjs
-          cmake -S daemon -B "$RUNNER_TEMP/host" -DOPENSTATION_BUILD_TESTS=ON -DOPENSTATION_ENABLE_SANITIZERS=ON
-          tests=(ota_health_test golden_setup remote_keys_test openai_realtime_test openai_live_test assistant_personality_config_test chatgpt_startup_test chatgpt_standby_test chatgpt_oauth_test http_connect_timeout_test live_turn_policy_test barge_onset_buffer_test smart_barge_vad_test)
+          cmake -S daemon -B "$RUNNER_TEMP/host" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DOPENSTATION_BUILD_TESTS=ON -DOPENSTATION_RUST_CORE=OFF -DOPENSTATION_ENABLE_SANITIZERS=ON
+          tests=(ota_health_test intel_wifi_recovery_test golden_setup remote_keys_test openai_realtime_test openai_live_test assistant_personality_config_test chatgpt_startup_test chatgpt_standby_test chatgpt_oauth_test http_connect_timeout_test live_turn_policy_test barge_onset_buffer_test smart_barge_vad_test)
           tests+=(home_device_routes_test wake_interrupt_policy_test caller_voice_test neural_speaker_test topic_memory_test topic_session_test chatgpt_manager_test stability_test)
           cmake --build "$RUNNER_TEMP/host" -j"$(nproc)" --target "${tests[@]}"
           ctest --test-dir "$RUNNER_TEMP/host" --output-on-failure --no-tests=error -R "^($(IFS='|'; echo "${tests[*]}"))$"
@@ -64,6 +65,7 @@ jobs:
           if [[ ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358'
           fi
+          rustup target add aarch64-linux-android
           bash scripts/build_max_fork.sh "$GITHUB_REF_NAME" dist
           python3 scripts/package_max_fork.py "$GITHUB_REF_NAME" "$(git rev-parse HEAD)" dist
       - uses: actions/upload-artifact@v4

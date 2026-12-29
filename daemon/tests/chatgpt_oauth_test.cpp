@@ -58,6 +58,7 @@ void test_canonical_helpers() {
     assert(realtime_model_allowed("gpt-realtime-2.1-mini"));
     assert(realtime_model_allowed("gpt-realtime-1.5"));
     assert(realtime_model_allowed("gpt-live-1.1-codex"));
+    assert(!realtime_model_allowed("gpt-live-1.2"));
     assert(!realtime_model_allowed("whisper-1"));
     assert(canonical_realtime_model("gpt-realtime-1.5") == "gpt-realtime-1.5");
     assert(canonical_realtime_model("gpt-live-1.1-codex") == "gpt-live-1.1-codex");

@@ -67,7 +67,7 @@ button:not(:disabled), .btn:not(:disabled), summary { cursor:pointer; }
 .btn:not(:disabled):active { transform:scale(.97); }
 input[type=checkbox] { width:20px; height:20px; margin:0; flex-shrink:0; }
 input[type=range] { min-height:30px; margin-inline:0; }
-#dashVol { --volume-thumb:21px; }
+#dashVol,#musicVol { --volume-thumb:21px; }
 .ring-svg { display:block; }
 .face-checks { grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr)); }
 .face-checks label { overflow-wrap:anywhere; }
@@ -286,6 +286,31 @@ html[data-osm-theme="light"]:not(.os-new-year) .side-nav .tab.active .ico { colo
 .appbar .bar-action:hover, .appbar #findSettings:hover { background:var(--subtle); }
 .page-title { font-weight:650; }
 #findSettings { color:var(--muted); }
+#openSettingsCatalog { display:flex; width:100%; justify-content:space-between; margin:-8px 0 16px; }
+#settingsFinder:not([open]) { display:none; }
+#settingsFinder[open] { height:fit-content; }
+#settingsFinder.settings-fallback { position:fixed; z-index:9999; inset:12px 0 auto; box-shadow:0 0 0 100vmax #080b0ec4; }
+#settingsFinder header { gap:8px; }
+#settingsTitle { flex:1; min-width:0; overflow-wrap:anywhere; }
+#settingsFinder #settingsTitle:focus { outline:none; }
+#settingsFinder .settings-back { line-height:1; padding-bottom:4px; font-size:30px; }
+#settingsFinder #settingsResults.settings-groups button { gap:12px; min-height:48px; }
+#settingsResults.settings-groups button svg { flex:none; width:21px; height:21px; color:var(--accent); }
+#settingsResults.settings-groups button span { flex:1; font-weight:550; }
+#settingsResults.settings-groups button small { margin:0; font-variant-numeric:tabular-nums; }
+#settingsResults button + button { border-top:1px solid var(--border); border-radius:0; }
+#settingsResults button:first-child { border-radius:0; }
+#settingsResults button:focus-visible { outline-offset:-2px; }
+@media (min-width:761px) {
+  #settingsFinder { width:min(660px,calc(100% - 48px)); }
+  #settingsResults.settings-groups { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  #settingsFinder #settingsResults.settings-groups button {
+    padding:14px; border:1px solid var(--border); border-radius:12px; min-height:64px; background:var(--bg);
+  }
+  #settingsFinder #settingsResults.settings-groups button:is(:hover,:focus-visible) {
+    color:var(--text); background:var(--accent-soft); border-color:var(--accent);
+  }
+}
 .quick-menu { background:var(--card); border:1px solid var(--border); border-radius:10px; }
 #quickMenu .btn.btn-accent { color:var(--text); background:var(--raised); border-color:var(--border); }
 #quickMenu .btn.btn-accent img.sp-ico { filter:none; }
@@ -547,6 +572,32 @@ body.no-track #dashGrid .dash-meta #dashSource { display:none; }
   #musicUnifiedBar #showTimers { padding-inline:10px; }
 }
 #musicMain .player-glass-card { background:var(--card); }
+#musicVolumeBar {
+  display:flex; flex-wrap:nowrap; align-items:center; gap:6px; grid-column:1/-1;
+  width:100%; min-width:0; max-width:42rem; box-sizing:border-box; margin-inline:auto;
+}
+#musicUnifiedBar > #musicVolumeBar { margin-inline:0; }
+#musicMain #musicVolumeBar { border-top:1px solid var(--border); padding-top:8px; }
+#musicRadio #musicVolumeBar { margin-block:8px 0; margin-inline:0; }
+#musicVolumeBar button {
+  display:inline-flex; flex:0 0 44px; align-items:center; justify-content:center;
+  min-width:44px; height:44px; padding:0; color:var(--text); background:transparent;
+  border:0; border-radius:12px; cursor:pointer; box-shadow:none;
+}
+#musicVolumeBar button:disabled { opacity:.42; cursor:default; }
+#musicVolumeBar button:not(:disabled):active, #musicVolumeBar #musicMute[aria-pressed=true] {
+  color:var(--accent); background:var(--accent-soft);
+}
+#musicVolumeBar #musicPercent {
+  flex-basis:3.3em; font-size:.9rem; font-variant-numeric:tabular-nums; font-weight:600;
+}
+#musicVolumeBar #musicVol { min-width:0; margin:0; padding:0; }
+@media (hover:hover) {
+  #musicVolumeBar button:not(:disabled):hover { background:var(--subtle); }
+}
+@media (max-width:390px) {
+  #musicVolumeBar { gap:0; }
+}
 #musicMain .player-glass-card .glass-content { padding:18px; min-width:0; }
 #musicMain .player { display:grid; grid-template-columns:minmax(0,1fr); align-items:center; gap:12px; }
 #musicMain .player__thumb { justify-content:flex-start; min-width:0; }
@@ -671,10 +722,10 @@ html[data-osm-theme="light"]:not(.os-new-year) #panelMode .seg.active { backgrou
 html[data-osm-theme="light"]:not(.os-new-year) .dash-four [aria-pressed=true]::after {
   background:radial-gradient(circle at 25px 50%,white 7px, transparent 8px) var(--on-color);
 }
-html[data-osm-theme="light"]:not(.os-new-year) #dashVol {
+html[data-osm-theme="light"]:not(.os-new-year) :is(#dashVol,#musicVol) {
   --fill:linear-gradient(to right,var(--accent) var(--volume,0%),#ced7e5 var(--volume,0%));
 }
-html[data-osm-theme="light"]:not(.os-new-year) #dashVol::-webkit-slider-thumb { background:var(--accent); box-shadow:0 0 0 3px #fff,0 1px 5px #0004; }
+html[data-osm-theme="light"]:not(.os-new-year) :is(#dashVol,#musicVol)::-webkit-slider-thumb { background:var(--accent); box-shadow:0 0 0 3px #fff,0 1px 5px #0004; }
 html[data-osm-theme="light"]:not(.os-new-year) .remote-console .dpad {
   background:#f3f6fb; border-color:var(--border);
   box-shadow:0 1px 0 5px #dce5f0,0 2px 0 5px #fff,0 8px 10px #1c211719;
@@ -806,6 +857,14 @@ html[data-osm-theme="light"] #yandexIotCard { --yiot-tile:#edf0f6; --yiot-button
 .yiot-toolbar button:hover:not(:disabled), .yiot-power:hover:not(:disabled) { box-shadow:inset 0 0 0 1px currentColor; }
 #yandexIotCard h2, #yandexIotCard h3 { margin:0; }
 #yandexIotCard p { margin:8px 0; }
+#yiotCredentials > details { border-top:1px solid var(--border); }
+#yiotGuide ol { padding-left:1.4em; margin:0 0 12px; line-height:1.5; }
+#yiotGuide li + li { margin-top:10px; }
+#yiotGuide .yiot-uri { overflow-wrap:anywhere; user-select:all; }
+#yiotGuideError:empty, #yiotPairStatus:empty { display:none; }
+#yiotAuthorize { max-width:100%; white-space:normal; text-align:center; text-decoration:none; }
+#yiotAuthorize[aria-disabled=true] { opacity:.58; cursor:default; }
+#yiotPairStatus, #yiotStatusMsg { overflow-wrap:anywhere; }
 #yiotStatusMsg:empty, #yiotError:empty, #yiotBadge:empty, #yiotSettings[hidden] ~ #yiotDevicesGrid .yiot-access { display:none; }
 #yiotError { margin-top:10px; font-size:.92rem; }
 #yiotSettings { margin-top:12px; padding:12px 16px; border-radius:16px; background:var(--field); }
@@ -1138,6 +1197,17 @@ html[data-osm-theme="light"] #yandexIotCard { --yiot-tile:#edf0f6; --yiot-button
 .content :is(#tab-alice,#tab-system,#tab-sound,#tab-remote) .row-between > h2 { margin:0; }
 .content :is(.dialog-card,#healthCard,#otaCard,#hdmiDisplayCard) > .row-between:first-child { margin-bottom:12px; }
 .content .dialog-card > .btn-row .btn { flex:1 1 auto; }
+#otaTrackRow { margin-bottom:14px; }
+#otaTrackRow .row-between { margin-bottom:6px; }
+#otaTrackChoices { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:min(100%,16rem); }
+#otaTrackChoices .seg { min-height:44px; padding-inline:6px; }
+#otaTrackChoices .seg.active { background:var(--accent-soft); color:var(--accent); font-weight:650; }
+#otaTrackChoices .seg:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+#otaTrackChoices .seg:disabled { cursor:default; opacity:.72; }
+@media (max-width:520px) {
+  #otaTrackChoices { width:100%; }
+  #otaCard > .btn-row .btn { flex:1 1 auto; }
+}
 #tab-alice :is(.dialog-card,.voice-card) > :last-child { margin-bottom:0; }
 .content .save-receipt:has(span:empty + button[hidden]) { display:none; }
 @media (min-width:761px) {

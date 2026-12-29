@@ -1,3 +1,6 @@
+#ifdef OPENSTATION_RUST_WAKE
+#define OPENSTATION_LIVE_PARITY 1
+#endif
 #include "assistant/live_turn_policy.hpp"
 
 #include <cassert>
@@ -483,6 +486,15 @@ int main() {
 
     // Калибровка параметров и политика умного перебивания BargeInGate::feed_smart.
     {
+#ifdef OPENSTATION_RUST_WAKE
+        // У отдельного C++-шлюза Silero нет аналога в ABI Rust. Связку CAM++
+        // и очередей из прошивки проверяет интеграционный тест менеджера.
+        using legacy_live::BargeInGate;
+        using legacy_live::SmartBargeSensitivity;
+        using legacy_live::parse_smart_barge_sensitivity;
+        using legacy_live::smart_barge_params;
+        using legacy_live::smart_barge_energy_above_threshold;
+#endif
         assert(parse_smart_barge_sensitivity("low") == SmartBargeSensitivity::Low);
         assert(parse_smart_barge_sensitivity("medium") == SmartBargeSensitivity::Medium);
         assert(parse_smart_barge_sensitivity("high") == SmartBargeSensitivity::High);

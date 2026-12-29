@@ -16,7 +16,7 @@ namespace openstation {
 
 using VoiceVector = std::vector<float>;
 using VoiceKeys = std::map<std::string, VoiceVector>;
-using VoicePcm = std::vector<int16_t>;
+using SpeakerPcm = std::vector<int16_t>;
 
 // Вход — только моно PCM16 16 кГц с микрофона станции. Векторы никогда не входят в публичный JSON.
 class SpeakerModel {
@@ -25,7 +25,7 @@ public:
     ~SpeakerModel();
     bool load(const std::string& model, const std::string& libs);
     bool ready() const { return ready_.load(); }
-    VoiceVector extract(const VoicePcm& pcm, int min_speech_ms) const;
+    VoiceVector extract(const SpeakerPcm& pcm, int min_speech_ms) const;
 private:
     struct Api;
     mutable std::mutex mu_;
@@ -59,7 +59,7 @@ private:
     uint64_t generation_ = 0;
     std::string listener_;
     std::vector<VoiceVector> samples_;
-    VoicePcm pcm_;
+    SpeakerPcm pcm_;
 };
 
 // Одна привязка на диалог. Inference идёт в отдельном потоке, не в callback аудиодрайвера.
@@ -68,7 +68,7 @@ public:
     explicit NeuralSpeaker(const SpeakerModel& model) : model_(model) {}
     ~NeuralSpeaker();
     bool start(const VoiceVector& wake, const VoiceKeys& keys, const std::string& listener);
-    bool matches(const VoicePcm& pcm) const;
+    bool matches(const SpeakerPcm& pcm) const;
     bool matches_key(const VoiceVector& key) const;
     void reset();
     void reset_segment();
@@ -76,10 +76,10 @@ public:
     bool pending() const;
     uint64_t rejected() const { return rejected_.load(); }
     // Возвращает только уже проверенное окно. Непроверенные отсчёты не покидают модуль.
-    VoicePcm feed(const int16_t* pcm, size_t n, bool speech, bool reply, bool vad_speech);
+    SpeakerPcm feed(const int16_t* pcm, size_t n, bool speech, bool reply, bool vad_speech);
 private:
     struct Window {
-        VoicePcm pcm;
+        SpeakerPcm pcm;
         size_t voiced = 0, trailing = 0, speech_windows = 0;
         uint64_t epoch = 0;
     };
@@ -98,6 +98,6 @@ private:
     bool closer_to_other(const VoiceVector& sample) const;
     Window current_;
     std::deque<Window> jobs_;
-    std::deque<VoicePcm> accepted_;
+    std::deque<SpeakerPcm> accepted_;
 };
 } // namespace openstation

@@ -71,7 +71,7 @@ class BleRemoteManager(private val context: Context) {
     private var activeScanStatusCb: ((state: String, detail: String) -> Unit)? = null
     private var scanTimeoutRunnable: Runnable? = null
     private var scanConnectPollRunnable: Runnable? = null
-    private val scanOpSeq = AtomicInteger(0)
+    private val searches = RemoteScanSessions()
     // В отличие от activeScanStatusCb, отслеживает ручную попытку и после обнаружения устройства.
     private var manualPairStatus: ((String, String) -> Unit)? = null
 
@@ -229,7 +229,7 @@ class BleRemoteManager(private val context: Context) {
                 scheduleReconnect(30_000L)
                 return
             }
-            if (scanning.get() || bondReceiver != null) {
+            if (scanning.get() || bondReceiver != null || manualPairStatus != null) {
                 scheduleReconnect(30_000L)
                 return
             }
@@ -523,33 +523,36 @@ class BleRemoteManager(private val context: Context) {
 
     fun startAutoScanAndPair(
         durationMs: Long = 60000L,
+        forceScan: Boolean = false,
         onStatus: (state: String, detail: String) -> Unit
-    ) {
-        startAutoScanAndPair(durationMs, forceScan = false, onStatus = onStatus)
-    }
-
-    fun startAutoScanAndPair(
-        durationMs: Long = 60000L,
-        forceScan: Boolean,
-        onStatus: (state: String, detail: String) -> Unit
-    ) {
-        val seq = scanOpSeq.incrementAndGet()
+    ): () -> Unit {
+        val seq = searches.begin()
         startAutoScanAndPairInternal(durationMs, forceScan, seq, { state, detail ->
-            if (!released && seq == scanOpSeq.get()) {
-                manualPairStatus = when (state) {
-                    "searching", "found", "pairing", "connecting" -> onStatus
-                    else -> null
+            if (!released && searches.owns(seq)) {
+                if (state == "connected" || state == "error" || state == "not_found") {
+                    if (!searches.finish(seq)) return@startAutoScanAndPairInternal
+                    manualPairStatus = null
                 }
                 onStatus(state, detail)
             }
         }, 0)
+        return {
+            if (Looper.myLooper() == Looper.getMainLooper()) cancelSearch(seq)
+            else handler.post { cancelSearch(seq) }
+        }
+    }
+
+    private fun cancelSearch(seq: Int) {
+        if (!searches.finish(seq)) return
+        manualPairStatus = null
+        stopScanInternal(scheduleReconnect = true)
     }
 
     fun forgetBondedRemotes(onDone: (removedCount: Int, detail: String) -> Unit) {
         handler.post {
             if (released) return@post
             manualPairStatus = null
-            scanOpSeq.incrementAndGet()
+            searches.begin()
             connectSeq.incrementAndGet()
             hidConnecting.set(false)
             handler.removeCallbacks(reconnectTask)
@@ -585,7 +588,13 @@ class BleRemoteManager(private val context: Context) {
         enableAttempts: Int
     ) {
         handler.post {
-            if (released || seq != scanOpSeq.get()) return@post
+            if (released || !searches.owns(seq)) return@post
+            if (enableAttempts == 0) {
+                stopScanInternal(scheduleReconnect = false)
+                // Disarm a receiver left by a previous search before installing a new one.
+                unregisterBondReceiver()
+                manualPairStatus = onStatus
+            }
             if (!context.checkBluetoothPermission(scan = true)) {
                 if (reconnectActive) scheduleReconnect(25_000L)
                 onStatus("error", "Разрешите доступ к устройствам поблизости для поиска пульта")
@@ -1346,19 +1355,6 @@ class BleRemoteManager(private val context: Context) {
         }
     }
 
-    fun stopScan(scheduleReconnect: Boolean = true) {
-        scanOpSeq.incrementAndGet()
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            manualPairStatus = null
-            stopScanInternal(scheduleReconnect)
-        } else {
-            handler.post {
-                manualPairStatus = null
-                stopScanInternal(scheduleReconnect)
-            }
-        }
-    }
-
     private fun stopScanInternal(scheduleReconnect: Boolean) {
         scanTimeoutRunnable?.let { handler.removeCallbacks(it) }
         scanTimeoutRunnable = null
@@ -1389,7 +1385,7 @@ class BleRemoteManager(private val context: Context) {
 
     fun release() {
         released = true
-        scanOpSeq.incrementAndGet()
+        searches.begin()
         connectSeq.incrementAndGet()
         hidConnecting.set(false)
         gattProbeInFlight.set(false)

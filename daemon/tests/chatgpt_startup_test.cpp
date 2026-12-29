@@ -215,6 +215,22 @@ void test_standby_isolation() {
     assert(f.manager.login_generation() == 0);
 }
 
+// Успешный HTTP без ключа не должен запускать повторный POST или переключать основной диалог в fallback.
+void test_standby_missing_key() {
+    Fixture f;
+    int calls = 0;
+    transport = [&](const HttpClientRequest& req) {
+        assert(req.url == kCodexRealtimeClientSecretsUrl);
+        auto resp = success();
+        if (++calls == 1) resp.body = R"({"session":{"model":"gpt-realtime-1.5"}})";
+        return resp;
+    };
+    assert(!f.mint("direct", true) && calls == 1 && f.key.empty() && f.hosts.empty());
+    assert(f.manager.status_json().get("realtimeState")->as_str() == "unknown");
+    assert(f.mint("direct") && calls == 2);
+    assert(f.manager.status_json().get("realtimeState")->as_str() == "ready");
+}
+
 // Ограничение подключения к серверу ключей не должно менять другие вызовы OAuth.
 void test_transcription_unchanged() {
     Fixture f;
@@ -252,6 +268,7 @@ int main() {
     test_abort();
     test_standby_refresh();
     test_standby_isolation();
+    test_standby_missing_key();
     test_transcription_unchanged();
     std::cout << "chatgpt_startup_test PASSED\n";
 }

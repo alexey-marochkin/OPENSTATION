@@ -29,9 +29,17 @@ int main() {
     assert(restored.load());
     auto& devices = restored.yandex_iot;
     assert(!devices.enabled && devices.disabled_device_ids == y.disabled_device_ids);
+    assert(yandex_iot_assistant_summary(devices).find("выключен") != std::string::npos);
+    assert(yandex_iot_detail::disconnected(devices).body.get("configured")->as_bool());
     devices.enabled = true;
+    const auto context = yandex_iot_assistant_summary(devices);
+    assert(context.find("yandex_iot_devices") != std::string::npos);
+    assert(context.find("yandex_iot_control") != std::string::npos);
+    assert(context.find("test-token") == std::string::npos);
     int actions = 0;
+    bool confirmed = true;
     auto request = [&](const HttpClientRequest& req) {
+        assert(req.max_redirects == 0 && req.verify_tls && req.headers.at("Authorization") == "Bearer test-token");
         HttpClientResponse r;
         r.ok = true;
         r.status_code = 200;
@@ -39,7 +47,12 @@ int main() {
             r.body = R"({"devices":[{"id":"lamp","name":"Lamp"},{"id":"fan-1","name":"Fan"}],"scenarios":[{"id":"evening","name":"Evening"}]})";
         } else {
             ++actions;
-            r.body = R"({"status":"ok"})";
+            Value data;
+            assert(json::Parser::parse(req.body, data));
+            const auto id = data.get("devices")->arr_val[0].get("id")->as_str();
+            r.body = R"({"status":"ok","devices":[{"id":")" + id +
+                R"(","capabilities":[{"type":"devices.capabilities.on_off","state":{"instance":"on","action_result":{"status":")" +
+                (confirmed ? "DONE" : "ERROR") + R"("}}}]}]})";
         }
         return r;
     };
@@ -62,10 +75,50 @@ int main() {
     assert(power("fan-1").http_status == 200 && actions == 1);
     assert(devices.set_device_enabled("lamp", true));
     assert(power("lamp").http_status == 200 && actions == 2);
+    confirmed = false;
+    assert(power("lamp").http_status == 502 && actions == 3);
+    // Удалять запомненный маршрут можно только по отказу именно для запрошенного действия.
+    auto failure = [&](const char* code, const char* id = "lamp", const char* type = "devices.capabilities.on_off",
+                       const char* instance = "on", const char* status = "ERROR") {
+        auto result = yandex_iot_control_with(devices, [&](const HttpClientRequest&) {
+            HttpClientResponse r;
+            r.ok = true;
+            r.status_code = 200;
+            r.body = std::string(R"({"status":"ok","devices":[{"id":")") + id +
+                R"(","capabilities":[{"type":")" + type + R"(","state":{"instance":")" + instance +
+                R"(","action_result":{"status":")" + status + R"(","error_code":")" + code +
+                R"(","error_message":"test-token"}}}]}]})";
+            return r;
+        }, "lamp", "devices.capabilities.on_off", "on", Value::make_bool(true));
+        assert(result.http_status == 502 && !result.body.get("ok")->as_bool());
+        assert(!result.body.get("response") && result.body.dump(-1).find("test-token") == std::string::npos);
+        return yandex_iot_detail::str_field(result.body, "errorCode");
+    };
+    for (const char* code : {"DEVICE_NOT_FOUND", "FORBIDDEN"}) {
+        assert(failure(code) == code);
+        assert(failure(code, "fan-1").empty());
+        assert(failure(code, "lamp", "devices.capabilities.range").empty());
+        assert(failure(code, "lamp", "devices.capabilities.on_off", "brightness").empty());
+        assert(failure(code, "lamp", "devices.capabilities.on_off", "on", "PENDING").empty());
+    }
+    assert(failure("DEVICE_UNREACHABLE").empty());
+    assert(failure("test-token").empty());
+    for (auto status : {401, 403, 429, 500}) {
+        auto failed = yandex_iot_fetch_info_with(devices, [&](const auto&) {
+            HttpClientResponse r;
+            r.status_code = status;
+            r.ok = true;
+            r.body = r.error = "test-token";
+            return r;
+        });
+        assert(failed.http_status == status && !failed.body.get("ok")->as_bool());
+        assert(failed.body.dump(-1).find("test-token") == std::string::npos);
+    }
     assert(!devices.allows_device("kitchen.2"));
     Value reset;
     assert(json::Parser::parse(R"({"yandexIot":{"clearToken":true}})", reset));
     restored.from_json(reset);
     assert(!devices.enabled && devices.token.empty() && devices.disabled_device_ids.empty());
+    assert(yandex_iot_assistant_summary(devices).find("не подключён") != std::string::npos);
     return 0;
 }

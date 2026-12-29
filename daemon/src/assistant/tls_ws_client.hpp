@@ -106,6 +106,7 @@ public:
     // extra_headers are appended to the upgrade request after the User-Agent line (Authorization etc.).
     // When upgrade_info is set it receives the status/line/body of a non-101 response; fetch_error_body
     // additionally reads more of the error body (bounded by Content-Length, 2048 bytes and 500 ms).
+    // timeout_ms is shared by all phases of this connection, including the HTTP upgrade.
     bool connect(const std::string& host,
                  int port,
                  const std::string& path_with_query,
@@ -117,7 +118,7 @@ public:
                  const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
                  WsUpgradeInfo* upgrade_info = nullptr,
                  bool fetch_error_body = false,
-                 const std::atomic<bool>* cancelled_before_connect = nullptr);
+                 const std::atomic<bool>* probe_cancel = nullptr);
 
     bool send_text(const std::string& text);
     bool send_ping(const std::string& payload = "");
@@ -142,8 +143,10 @@ public:
     int64_t last_ping_ms() const { return last_ping_ms_.load(); }
 
 private:
-    bool tls_write_all(const uint8_t* data, size_t len, int timeout_ms = 5000);
-    int tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& out_err);
+    bool tls_write_all(const uint8_t* data, size_t len, int timeout_ms = 5000,
+                       const std::atomic<bool>* probe_cancel = nullptr);
+    int tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& out_err,
+                      const std::atomic<bool>* probe_cancel = nullptr);
     bool send_ws_frame(uint8_t opcode, const uint8_t* data, size_t len);
     bool try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& protocol_err);
     void cleanup_tls();

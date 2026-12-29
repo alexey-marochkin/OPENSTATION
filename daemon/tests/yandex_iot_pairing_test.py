@@ -12,6 +12,7 @@ class PairingPanel(fixture.Panel):
         fixture.BASE = "http://" + host
         self.started = self.polls = 0
         self.cancelled = []
+        self.manual = []
         self.connected = False
         self.hold_start = None
         super().__init__(browser, width, 820)
@@ -20,12 +21,26 @@ class PairingPanel(fixture.Panel):
         self.page.locator("#yiotPair > summary").click()
 
     def route(self, route):
-        path = urlsplit(route.request.url).path
+        url = urlsplit(route.request.url)
+        path = url.path
         if path == "/api/yandex-iot/status":
-            return route.fulfill(json={"ok": True, "enabled": self.connected, "tokenSet": self.connected})
+            assert route.request.method == "GET" and url.query == "manage=1"
+            # После входа панель должна показать запрет, но не предлагать управление устройством.
+            devices = [{"id": "lamp", "name": "Торшер", "supportsOnOff": True,
+                        "enabledForStation": False}] if self.connected else []
+            return route.fulfill(json={"ok": True, "enabled": self.connected, "tokenSet": self.connected,
+                                       "devices": devices, "rooms": [], "scenarios": []})
         if not path.startswith("/api/yandex-iot/auth/"):
             return super().route(route)
+        assert route.request.method == "POST" and not url.query
         body = route.request.post_data_json
+        if path.endswith("/token"):
+            self.manual.append(body)
+            if body == {"token": "expired-token"}:
+                return route.fulfill(status=401, json={"error": "Яндекс отклонил токен"})
+            assert body == {"token": "manual-token"}
+            self.connected = True
+            return route.fulfill(json={"ok": True, "enabled": True, "tokenSet": True})
         if path.endswith("/start"):
             assert body == {"clientId": "a" * 32, "secret": "fixture-only-secret"}
             self.started += 1
@@ -37,6 +52,9 @@ class PairingPanel(fixture.Panel):
                 return
             if self.started == 3:
                 start["expiresIn"] = 6
+                start["verificationUrl"] = "https://ya.ru/device"
+            if self.started == 4:
+                start["verificationUrl"] = "https://unexpected.invalid/"
             return route.fulfill(json=start)
         assert set(body) == {"session"}
         if path.endswith("/cancel"):
@@ -84,12 +102,14 @@ def check(browser, width):
     p.clock.install()
     ui.start()
     p.locator("#yiotQrBox").wait_for()
+    assert p.locator("#yiotVerification").get_attribute("href") == "https://ya.ru/device"
     with p.expect_response("**/api/yandex-iot/auth/cancel"):
         p.clock.fast_forward(6100)
     assert "истёк" in p.locator("#yiotPairStatus").inner_text()
     assert ui.polls == 0
     ui.start()
     p.locator("#yiotQrBox").wait_for()
+    assert p.locator("#yiotVerification").get_attribute("href") == "https://oauth.yandex.ru/device"
     p.clock.fast_forward(5100)
     p.wait_for_function("() => yiotPairStatus.textContent === 'Яндекс отменил вход'")
     assert p.locator("#btnYiotStart").is_enabled()
@@ -112,6 +132,50 @@ def check(browser, width):
     print("PASS", width, "validation, stale start, cancel, expiry, denial, slow_down, success")
 
 
+def manual(browser, width):
+    ui = PairingPanel(browser, "openstation.local", width)
+    p = ui.page
+    app_id = "1" * 32
+    p.locator("#yiotClientId").fill(app_id)
+    p.locator("#yiotSecret").fill("never-in-link")
+    p.locator("#yiotGuide > summary").click()
+    link = p.locator("#yiotAuthorize")
+    p.wait_for_function("() => yiotAuthorize.hasAttribute('href')")
+    href = link.get_attribute("href")
+    assert href.startswith("https://oauth.yandex.ru/authorize?response_type=token&client_id=" + app_id)
+    assert "never-in-link" not in href and "verification_code" in href
+    assert p.locator("#yiotGuide").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    p.locator("#yiotGuideId").fill(app_id + "&extra=1")
+    assert not link.get_attribute("href")
+    field, save = p.locator("#yiotToken"), p.locator("#btnYiotSave")
+    for bad in ["bad token", "https://invalid.local/verification_code#access_token=other",
+                "https://oauth.yandex.ru/verification_code#access_token=one&access_token=two"]:
+        field.fill(bad)
+        save.click()
+        assert not ui.manual
+    field.fill("OAuth expired-token")
+    save.click()
+    p.wait_for_function("() => yiotStatusMsg.textContent.includes('отклонил токен')")
+    assert not field.input_value() and not ui.connected
+    field.fill("https://oauth.yandex.ru/verification_code#access_token=manual-token&expires_in=123")
+    save.click()
+    p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+    assert p.locator("#yiotSettings").is_hidden()
+    p.locator("#btnYiotSettings").click()
+    p.locator("#yiotConnection").wait_for()
+    assert ui.connected and p.locator("#yiotEnabled").is_checked()
+    lamp = p.locator(".yiot-device").filter(has_text="Торшер")
+    assert lamp.is_visible() and not lamp.locator('input[type="checkbox"]').is_checked()
+    assert lamp.locator(".yiot-power").is_hidden() and not ui.writes("yandex-iot/action")
+    assert p.locator("#yiotCredentials").is_visible() and field.is_hidden()
+    assert not p.locator("#yiotGuideId").input_value() and not p.locator("#yiotAuthorize").get_attribute("href")
+    assert not field.input_value() and not p.locator("#yiotSecret").input_value()
+    assert ui.manual == [{"token": "expired-token"}, {"token": "manual-token"}]
+    assert "manual-token" not in p.content() and not ui.errors
+    ui.close()
+    print("PASS", width, "manual guide, input filtering, errors, token-only request, clearing secrets")
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE"),
@@ -124,4 +188,5 @@ if __name__ == "__main__":
         print("PASS no client secret on external HTTP")
         for width in (360, 1280):
             check(browser, width)
+            manual(browser, width)
         browser.close()

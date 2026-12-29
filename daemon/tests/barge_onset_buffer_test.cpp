@@ -1,3 +1,6 @@
+#ifdef OPENSTATION_RUST_WAKE
+#define OPENSTATION_ONSET_PARITY 1
+#endif
 #include "assistant/barge_onset_buffer.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include <cassert>
@@ -86,6 +89,11 @@ int main() {
 
     // trim_to_recent_frames сохраняет только последние keep_frames кадров и не выставляет trimmed_.
     {
+#ifdef OPENSTATION_RUST_WAKE
+        // Ручное отсечение шума есть только в прежнем C++-шлюзе Silero.
+        // Основные сценарии выше используют выбранный при сборке буфер.
+        using legacy_onset::BargeOnsetWindow;
+#endif
         BargeOnsetWindow smart_win(frame * 20U);
         for (int n = 1; n <= 5; ++n) {
             std::vector<int16_t> f(frame, static_cast<int16_t>(n));

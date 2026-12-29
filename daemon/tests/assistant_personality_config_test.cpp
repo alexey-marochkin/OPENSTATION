@@ -150,6 +150,36 @@ int main() {
         return value;
     };
     {
+        TestDirectory temp("ha-response");
+        DaemonConfig writer, reader;
+        writer.path = reader.path = temp.path() + "/settings.json";
+        const auto grant = parse_patch(R"({"homeAssistant":{"responseServices":["script.usage","esphome.voltage"]}})");
+        writer.from_json(grant);
+        assert(writer.home_assistant.response_services.empty());
+        writer.from_json(parse_patch(R"({"homeAssistant":{"url":"http://ha.local:8123","token":"test-account"}})"));
+        writer.from_json(grant);
+        assert(writer.home_assistant.response_services.size() == 2);
+        assert(writer.save() && reader.load());
+        const auto approved = writer.home_assistant.response_services;
+        assert(reader.home_assistant.response_services == approved);
+        reader.from_json(parse_patch(R"({"homeAssistant":{"token":""}})"));
+        assert(reader.home_assistant.response_services == approved);
+        for (const char* patch : {
+                 R"({"homeAssistant":{"url":"http://another-host.local"}})",
+                 R"({"homeAssistant":{"token":"new-account"}})",
+                 R"({"homeAssistant":{"clearToken":true}})",
+                 R"({"homeAssistant":{"responseServices":["script.usage","esphome.*"]}})",
+                 R"({"homeAssistant":{"responseServices":[]}})"}) {
+            auto changed = reader;
+            changed.from_json(parse_patch(patch));
+            assert(changed.home_assistant.response_services.empty());
+        }
+        reader.from_json(parse_patch(R"({"homeAssistant":{"responseServices":["script.usage"]}})"));
+        assert(reader.save() && writer.load());
+        assert(writer.home_assistant.response_services.size() == 1);
+        assert(writer.home_assistant.response_services.count("script.usage"));
+    }
+    {
         DaemonConfig buttons, restored;
         buttons.from_json(parse_patch(R"({"input":{"rotaryStep":2}})"));
         buttons.sanitize_and_validate();
@@ -634,15 +664,19 @@ int main() {
         // Live доступен только при явном выборе API. Смена способа входа не переносит модель в OAuth.
         json::Value live_patch = json::Value::make_obj();
         live_patch["assistant"]["openaiModel"] = json::Value::make_str("gpt-live-1.2");
+        live_patch["assistant"]["openaiOauthRealtimeModel"] = json::Value::make_str("gpt-live-1.2");
         rt.from_json(live_patch);
         assert(rt.assistant.openai_model == "gpt-live-1.2");
         assert(rt.assistant.openai_oauth_realtime_model == "gpt-realtime-1.5");
         DaemonConfig restored;
         restored.from_json(rt.to_json());
         assert(restored.assistant.openai_model == "gpt-live-1.2");
-        live_patch["assistant"]["openaiModel"] = json::Value::make_str("gpt-realtime-2.1-mini");
-        restored.from_json(live_patch);
-        assert(restored.assistant.openai_model == "gpt-realtime-2.1-mini");
+        for (const char* model : {"gpt-realtime-2.1-mini", "gpt-realtime-1.5", "gpt-realtime-2"}) {
+            live_patch["assistant"]["openaiModel"] = json::Value::make_str(model);
+            restored.from_json(live_patch);
+            assert(restored.assistant.openai_model == model);
+            assert(restored.assistant.openai_oauth_realtime_model == "gpt-realtime-1.5");
+        }
     }
     // Zigbee config defaults, bounds clamping & JSON roundtrip
     {

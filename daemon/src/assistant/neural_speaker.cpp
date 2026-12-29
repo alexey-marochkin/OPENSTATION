@@ -105,7 +105,7 @@ bool SpeakerModel::load(const std::string& model, const std::string& libs) {
 }
 
 // Срезаем тишину, отбрасываем перегрузку и недостаточно длинную речь до вызова CAM++.
-VoiceVector SpeakerModel::extract(const VoicePcm& pcm, int min_speech_ms) const {
+VoiceVector SpeakerModel::extract(const SpeakerPcm& pcm, int min_speech_ms) const {
     if (!ready_ || pcm.size() > kSample || pcm.size() < 3200) return {};
     size_t first = pcm.size(), last = 0, voiced = 0, clipped = 0;
     for (size_t i = 0; i + 320 <= pcm.size(); i += 320) {
@@ -163,7 +163,7 @@ void VoiceEnrollment::cancel() {
     std::lock_guard<std::mutex> lock(mu_);
     ++generation_;
     recording_ = false;
-    samples_.clear(); listener_.clear(); VoicePcm{}.swap(pcm_);
+    samples_.clear(); listener_.clear(); SpeakerPcm{}.swap(pcm_);
     cv_.notify_all();
 }
 
@@ -209,18 +209,18 @@ VoiceEnrollment::Result VoiceEnrollment::finish(const SpeakerModel& model, uint6
     std::unique_lock<std::mutex> lock(mu_);
     auto cancelled = [&]{ return ticket != generation_ || !recording_; };
     if (!cv_.wait_for(lock, std::chrono::seconds(6), [&]{ return cancelled() || pcm_.size() == kSample; })) {
-        recording_ = false; VoicePcm{}.swap(pcm_);
+        recording_ = false; SpeakerPcm{}.swap(pcm_);
         return {503, "Нет сигнала от микрофона станции", 0, {}, ticket};
     }
     if (cancelled()) return {409, "Запись отменена", 0, {}, ticket};
     computing_ = true;
-    VoicePcm audio = std::move(pcm_);
+    SpeakerPcm audio = std::move(pcm_);
     lock.unlock();
     auto key = model.extract(audio, 1200);
     lock.lock();
     if (cancelled()) return {409, "Запись отменена", 0, {}, ticket};
     recording_ = false;
-    VoicePcm{}.swap(pcm_);
+    SpeakerPcm{}.swap(pcm_);
     const int count = static_cast<int>(samples_.size());
     if (key.empty()) return {400, "Нужно больше чистой речи. Произнесите фразу ещё раз", count, {}, ticket};
     for (const auto& previous : samples_)
@@ -278,7 +278,7 @@ bool NeuralSpeaker::start(const VoiceVector& wake, const VoiceKeys& keys, const 
     return true;
 }
 
-bool NeuralSpeaker::matches(const VoicePcm& pcm) const {
+bool NeuralSpeaker::matches(const SpeakerPcm& pcm) const {
     return matches_key(model_.extract(pcm, 200));
 }
 
@@ -305,7 +305,7 @@ bool NeuralSpeaker::pending() const {
 
 // Пакет до 800 мс с короткой предзаписью. Пропущенная эпоха, перегрузка или смена
 // направления означают сброс; ни при каких условиях не выдаём необработанный звук.
-VoicePcm NeuralSpeaker::feed(const int16_t* pcm, size_t n, bool speech, bool reply, bool vad_speech) {
+SpeakerPcm NeuralSpeaker::feed(const int16_t* pcm, size_t n, bool speech, bool reply, bool vad_speech) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!active_ || !pcm || !n || n > 16000) return {};
     if (reply != reply_) { clear_locked(); reply_ = reply; }

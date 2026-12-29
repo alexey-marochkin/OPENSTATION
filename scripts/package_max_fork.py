@@ -8,21 +8,25 @@ from pathlib import Path
 
 
 REPO = "alexey-marochkin/OPENSTATION"
-VERSION = "2.0.46"
+VERSION = "2.0.49"
 CHANGES = {
-    "v2.0.46-fork.1": "Запуск ChatGPT Realtime, экспериментальный GPT-Live по явному выбору, штатный экран подключения пульта на ТВ.",
-    "v2.0.46-fork.2": ("«Дом с Алисой»: статус подключения, плитки устройств по комнатам и настройки доступа. "
-                       "Ассистент получает статус настройки Яндекс Дома отдельно от Home Assistant и может проверить список устройств."),
-    "v2.0.46-fork.3": ("Умное голосовое перебивание на базе Silero VAD с выбором чувствительности и сохранением начала фразы. "
-                       "Опциональная предварительная подготовка резервной сессии ChatGPT Realtime для ускорения отклика."),
-    "v2.0.46-fork.4": ("Поиск устройств в подключённых системах умного дома, память по темам (по выбору) и семейные профили. "
-                       "Перебивание по умолчанию — только по имени. Для распознавания голоса и естественного диалога нужна отдельная модель WeSpeaker CAM++. "
-                       "Детский режим: без поддержки фильтра 18+ в плеере голосовой запуск музыки для ребёнка блокируется."),
+    "v2.0.49-fork.1": ("При переходе с 2.0.46 обновляются служба и официальный лаунчер автора, клавиатура не меняется. "
+                       "Восстановление Wi-Fi Intel 7265 на Макс, новый мастер первого запуска на ТВ, раздельная громкость динамиков и HDMI. "
+                       "Сохранены семейные профили, память по темам и перебивание только по имени. "
+                       "Для распознавания голоса нужна отдельная модель WeSpeaker CAM++. "
+                       "Без поддержки фильтра 18+ в плеере голосовой запуск музыки для ребёнка блокируется."),
 }
 APKS = {
-    "launcher": ("OpenStationLauncher.apk", "467a0e8d82772dcd719fd45eb71dd3d748353d880428588e34e01481b5fdc559"),
+    "launcher": ("OpenStationLauncher.apk", "e322550960c69673fee80a4ce535243aa25e6b3a3f0137ec62272dd4ff771fbc"),
     "ime": ("OpenStationIME.apk", "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb"),
 }
+
+
+# Тег обязан соответствовать версии из манифеста. Номер форка растёт внутри своей базы.
+def build_order(tag, version=VERSION):
+    if not isinstance(tag, str) or not re.fullmatch(rf"v{re.escape(version)}-fork\.[1-9][0-9]*", tag):
+        raise ValueError("Неверный тег Max или версия базы")
+    return (*map(int, version.split(".")), int(tag.rsplit(".", 1)[1]))
 
 
 # Проверяем зафиксированные APK автора, даже если изменён сам исходный манифест.
@@ -40,10 +44,12 @@ def official_apks(base, firmware):
 
 # Оставляем версию Android-стека; идентификатор тестовой сборки хранится отдельно.
 def manifest(tag, source, firmware, daemon):
-    if not re.fullmatch(rf"v{re.escape(VERSION)}-fork\.[1-9][0-9]*", tag) or not re.fullmatch("[0-9a-f]{40}", source):
-        raise ValueError("Неверный тег или коммит")
+    build_order(tag)
+    if not re.fullmatch("[0-9a-f]{40}", source):
+        raise ValueError("Неверный коммит")
     base = json.loads((firmware / "manifest.json").read_text(encoding="utf-8-sig"))
-    if (base["device"], base["channel"], base["version"]) != ("yandexstation_2", "max", VERSION):
+    if ((base["device"], base["channel"], base["version"]) != ("yandexstation_2", "max", VERSION)
+            or base.get("releaseTrack", "stable") != "stable"):
         raise ValueError("Не та база Max")
     binary = daemon.read_bytes()
     if not (0 < len(binary) <= 64 * 1024**2 and binary.startswith(b"\x7fELF\x02\x01")
@@ -56,7 +62,7 @@ def manifest(tag, source, firmware, daemon):
     return dict(name="OpenStation Max", edition="OpenStation Max", device="yandexstation_2", channel="max",
                 isBeta=True, autonomous=True, version=VERSION, forkBuild=tag, sourceCommit=source,
                 buildTimeUtc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), files=files,
-                changelog=f"{tag}: тестовая служба Max. {CHANGES.get(tag, 'Обновление службы.')} Лаунчер и клавиатура без изменений.")
+                changelog=f"{tag}: тестовая служба Max. {CHANGES.get(tag, 'Обновление службы.')}")
 
 
 if __name__ == "__main__":

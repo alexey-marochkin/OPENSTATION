@@ -1,4 +1,5 @@
 #include "assistant/wake_interrupt_policy.hpp"
+#include "assistant/wake_model_policy.hpp"
 #include "assistant/wake_word_tokens.hpp"
 #include "assistant/voice_stop_policy.hpp"
 #include <cassert>
@@ -54,6 +55,7 @@ int main() {
     assert(wake_keyword_action(true, true, true, false, false, false, true) == WakeKeywordAction::Ignore);
     assert(wake_keyword_action(true, true, true, true, false, false, true) == WakeKeywordAction::Ignore);
     assert(wake_keyword_action(true, true, true, false, true, true, true) == WakeKeywordAction::Ignore);
+    assert(wake_keyword_action(true, true, true, false, false, true, true) == WakeKeywordAction::Ignore);
     assert(wake_keyword_action(true, true, true, true, true, true, true) == WakeKeywordAction::Ignore);
     assert(wake_keyword_action(true, true, true, true, false, true, true) == WakeKeywordAction::Stop);
     assert(wake_keyword_action(true, true, false, true, false, true, true) == WakeKeywordAction::Stop);
@@ -116,14 +118,37 @@ int main() {
     assert(voice_stop_target(false, false, false, true, true, true, true) == VoiceStopTarget::Music);
     assert(voice_stop_target(false, false, true, false, true, true, true) == VoiceStopTarget::Ignore);
 
-    // Let the named music transcript finish when the legacy quick path is off.
+    // Without a router, leave the first stop to transcription.
     assert(voice_stop_target(true, false, true, true, false, true, false, true, true) == VoiceStopTarget::Ignore);
     assert(voice_stop_target(true, false, true, true, false, true, true, true, true) == VoiceStopTarget::Assistant);
     assert(voice_stop_target(true, false, true, true, false, true, false, false, true) == VoiceStopTarget::Assistant);
-    // В режиме name voice_commands_enabled() == false: bare stop не прерывает ассистента,
-    // но вне ответа быстрая остановка музыки по-прежнему работает отдельно.
+    assert(voice_stop_target(true, true, true, true, false, true, false, true, true, true) == VoiceStopTarget::NamedMusic);
+    assert(voice_stop_target(true, false, true, true, false, true, true, true, true, true) == VoiceStopTarget::Assistant);
+    assert(voice_stop_target(false, false, true, false, false, true, false, true, true, true) == VoiceStopTarget::Ignore);
+    assert(voice_stop_target(false, false, false, true, false, true, false, true, true, true) == VoiceStopTarget::Ignore);
+    assert(voice_stop_target(false, true, true, true, false, false, false, true, true, true) == VoiceStopTarget::Assistant);
+    // Отдельный «стоп» не прерывает ассистента, но вне ответа может остановить музыку.
     assert(voice_stop_target(true, true, true, false, true, true) == VoiceStopTarget::Ignore);
     assert(voice_stop_target(false, false, false, false, true, true) == VoiceStopTarget::Music);
+
+    // При смене режима сбрасываем незавершённое распознавание. При смене имени,
+    // быстрых команд или набора фраз достаточно обновить потоки общей модели.
+    using wake_model::Plan;
+    WakeWordSettings settings;
+    settings.stop_keywords = "стоп";
+    auto next = settings;
+    next.name_only = true;
+    assert(wake_model::choose(settings, next) == Plan::Reload);
+    settings = next;
+    assert(wake_model::choose(settings, next) == Plan::Unchanged);
+    next.keywords = "Джарвис";
+    assert(wake_model::choose(settings, next) == Plan::Streams);
+    settings = next;
+    next.quick_music_commands = true;
+    assert(wake_model::choose(settings, next) == Plan::Streams);
+    settings = next;
+    ++next.phrase_revision;
+    assert(wake_model::choose(settings, next) == Plan::Streams);
 
     BargeInGate gate;
     for (int i=0;i<100;++i) {

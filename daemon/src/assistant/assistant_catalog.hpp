@@ -49,7 +49,6 @@ inline bool yandex_iot_is_configured(const YandexIotConfig& cfg) {
 // Контекст для голосовой сессии и безопасная сводка для системных инструментов.
 std::string home_assistant_summary(const HomeAssistantConfig& cfg);
 json::Value home_assistant_diagnostics(const HomeAssistantConfig& cfg);
-std::string yandex_iot_summary(const YandexIotConfig& cfg);
 json::Value yandex_iot_diagnostics(const YandexIotConfig& cfg);
 
 // Body of the system instruction: persona/gender rules, personalized custom
