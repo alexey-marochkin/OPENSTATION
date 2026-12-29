@@ -6,9 +6,9 @@
   "isBeta": true,
   "autonomous": true,
   "version": "2.0.46",
-  "forkBuild": "v2.0.46-fork.3",
-  "sourceCommit": "ce9390a9aa07d2e678a42270181d874e07d73480",
-  "buildTimeUtc": "2026-12-29T06:46:04Z",
+  "forkBuild": "v2.0.46-fork.4",
+  "sourceCommit": "9a4533306b992647e3cdc940f0a04a4400bc7883",
+  "buildTimeUtc": "2026-12-29T16:46:32Z",
   "files": {
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
@@ -24,10 +24,10 @@
     },
     "daemon": {
       "fileName": "openstationd",
-      "size": 18666896,
-      "sha256": "e4088c067e8ad68f99e077c25d3f44c1d0ffd5109d313cece5ea06019feef1ac",
-      "url": "https://github.com/alexey-marochkin/OPENSTATION/releases/download/v2.0.46-fork.3/openstationd"
+      "size": 19178200,
+      "sha256": "096b27a7dba3f1a0e43df9eb05251a1d79d419fb753adea5ab4f3a8f6b56cef7",
+      "url": "https://github.com/alexey-marochkin/OPENSTATION/releases/download/v2.0.46-fork.4/openstationd"
     }
   },
-  "changelog": "v2.0.46-fork.3: тестовая служба Max. Умное голосовое перебивание на базе Silero VAD с выбором чувствительности и сохранением начала фразы. Опциональная предварительная подготовка резервной сессии ChatGPT Realtime для ускорения отклика. Лаунчер и клавиатура без изменений."
+  "changelog": "v2.0.46-fork.4: тестовая служба Max. Поиск устройств в подключённых системах умного дома, память по темам (по выбору) и семейные профили. Перебивание по умолчанию — только по имени. Для распознавания голоса и естественного диалога нужна отдельная модель WeSpeaker CAM++. Детский режим: без поддержки фильтра 18+ в плеере голосовой запуск музыки для ребёнка блокируется. Лаунчер и клавиатура без изменений."
 }
